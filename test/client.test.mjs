@@ -112,3 +112,20 @@ it('apply：slots.register 抛错也不影响插件加载（设置页降级，�
   }
   assert.doesNotThrow(() => mod.apply(ctx))
 })
+
+it('bundle 源码登记 Obsidian 第三模式与四个公开字段（静态接线；渲染层见 client-render.test.mjs）', () => {
+  // 不依赖 jsdom：UI 前置缺失导致渲染测试跳过时，这里仍守住 C2 的最小接线。
+  assert.ok(source.includes("edit('mode', 'obsidian')"), '分段控件应有 Obsidian 第三项')
+  for (const key of ['obsidianUrl', 'obsidianFolder', 'obsidianTimeout', 'obsidianAccess']) {
+    assert.ok(source.includes(`'${key}'`), `EDITABLE_FIELDS / current() 应登记 ${key}`)
+  }
+  for (const field of ['url', 'folder', 'timeoutMs', 'access']) {
+    assert.ok(source.includes(`path: ['obsidian', '${field}']`), `operations() 应发 obsidian.${field} 的 set`)
+  }
+  assert.ok(source.includes('必须是字面回环地址'), '前端校验：非法原点报字面回环')
+  assert.ok(source.includes('必须是 vault 内相对子目录'), '前端校验：非法目录报 vault 内相对子目录')
+  // 令牌只来自启动环境 AGENTMEMORY_OBSIDIAN_TOKEN：bundle 里不允许出现令牌输入项
+  assert.equal(/id:\s*'(obsidianToken|token)'/.test(source), false, '不允许令牌输入项')
+  assert.ok(source.includes('本页不输入令牌'), '表单提示明确令牌边界')
+  assert.ok(source.includes('Obsidian 模式不跑本地 publish 脚本'), '状态卡应有 obsidian publish 不支持提示')
+})

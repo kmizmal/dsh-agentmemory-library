@@ -9,11 +9,14 @@
  *     })
  *
  * 这一页要做的事（对应需求里的设置页部分）：
- *   · 模式切换控件：本地模式 / 云端模式（WebDAV）
- *   · 选本地 → 只显示「库根目录」；选云端 → 显示 WebDAV 地址 / 账号 / 密码（+ 高级项）
+ *   · 模式切换控件：本地模式 / 云端模式（WebDAV）/ Obsidian（Local REST API）
+ *   · 选本地 → 只显示「库根目录」；选云端 → 显示 WebDAV 地址 / 账号 / 密码（+ 高级项）；
+ *     选 Obsidian → 只显示四个公开字段（url / folder / timeoutMs / access）。
+ *     令牌只来自启动环境 AGENTMEMORY_OBSIDIAN_TOKEN，本页永远没有令牌输入项。
  *   · 必填校验（前端校验 + 宿主侧二次校验，错误定位到具体字段）
  *   · 保存成功/失败提示（toast）+「测试连接」按钮（保存前就能试）
- *   · 状态卡：当前生效库根/镜像、文件数、上次同步、密码是否已保存
+ *   · 状态卡：当前生效库根/镜像、文件数、上次同步、密码是否已保存；Obsidian 模式
+ *     展示请求权限与写能力（区分「配置允许」与「实际写能力未验证」），不展示令牌。
  *
  * 配置的读写走宿主自己的 `configForms`：它负责 revision 冲突检测、写进 profile 补丁、
  * 并且**不会把 `role('secret')` 字段回显给浏览器**（所以密码框永远是空的，
@@ -63,7 +66,8 @@
         '[data-aml-field]{display:flex;flex-direction:column;gap:4px}',
         '[data-aml-field] label{font-size:12px;color:var(--dsw-alias-label-secondary,#c2c7cf)}',
         '[data-aml-field] input[type=text],[data-aml-field] input[type=password],[data-aml-field] input[type=number]{background:var(--dsw-alias-bg-base,#1b1c1f);border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.14));border-radius:6px;color:inherit;padding:6px 8px;font-size:12.5px;font-family:inherit}',
-        '[data-aml-field] input:focus{outline:1px solid var(--dsw-alias-brand-primary,#6f9bff);outline-offset:0}',
+        '[data-aml-field] select{background:var(--dsw-alias-bg-base,#1b1c1f);border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,.14));border-radius:6px;color:inherit;padding:6px 8px;font-size:12.5px;font-family:inherit}',
+        '[data-aml-field] input:focus,[data-aml-field] select:focus{outline:1px solid var(--dsw-alias-brand-primary,#6f9bff);outline-offset:0}',
         '[data-aml-field] small{font-size:11px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8b9099)}',
         '[data-aml-field] small[data-err="1"]{color:var(--dsw-alias-state-warn-primary,#ff8a80)}',
         '[data-aml-row]{display:flex;gap:10px;flex-wrap:wrap;align-items:center}',
@@ -120,6 +124,28 @@
       function isAbsolutePath(value) {
         return typeof value === 'string' && (value.charAt(0) === '/' || /^[A-Za-z]:[\\/]/.test(value))
       }
+      /**
+       * Obsidian REST 原点：只接受字面回环 https://127.0.0.1:<port> 或 https://[::1]:<port>。
+       * 与宿主侧同一套规则的即时反馈（宿主那份才是权威）；明文 HTTP 由启动环境单独开关，
+       * 表单一律要求 https。
+       */
+      function isLoopbackOrigin(value) {
+        var match = /^https:\/\/(127\.0\.0\.1|\[::1\]):(\d{1,5})$/.exec(String(value || ''))
+        if (!match) return false
+        var port = Number(match[2])
+        return port >= 1 && port <= 65535
+      }
+      /** vault 内非根子目录相对路径：非空、不以 / 开头、无反斜杠、段不含 .. 且段首字符不是 .。 */
+      function isValidVaultRelative(value) {
+        var v = String(value || '')
+        if (!v || v.charAt(0) === '/' || v.indexOf('\\') !== -1) return false
+        var segments = v.split('/')
+        for (var i = 0; i < segments.length; i += 1) {
+          var segment = segments[i]
+          if (segment === '' || segment === '.' || segment === '..' || segment.charAt(0) === '.') return false
+        }
+        return true
+      }
       function trimmed(value) {
         return String(value === undefined || value === null ? '' : value).trim()
       }
@@ -137,6 +163,28 @@
           return String(ms)
         }
       }
+      /**
+       * Obsidian 写能力的一行展示文案：措辞区分「配置允许 X」与「实际写能力未验证」。
+       * 只描述后端 /status 给出的 writeCapability，不渲染令牌或独占写声明。
+       */
+      function writeCapabilityNote(wc) {
+        var requested = String((wc && wc.requested) || 'read')
+        var reason = wc && wc.reason ? String(wc.reason) : ''
+        var lines = []
+        if (wc && wc.create === true) {
+          lines.push('创建写入：已启用')
+        } else if (requested === 'create' || requested === 'update') {
+          lines.push('配置允许创建，实际写能力未验证' + (reason ? '（' + reason + '）' : ''))
+        } else {
+          lines.push('创建写入：未开启（请求权限 ' + requested + '）')
+        }
+        if (wc && wc.update === true) {
+          lines.push('更新写入：已启用')
+        } else {
+          lines.push('更新写入：未开放' + (requested === 'update' && reason ? '（' + reason + '）' : ''))
+        }
+        return lines.join('；')
+      }
 
       /**
        * 配置页里**所有可编辑控件**（改动检测的范围）。新增控件时必须同时登记在这里，
@@ -144,7 +192,7 @@
        * key 与 Panel 内 current() 的分支一一对应。
        */
       var EDITABLE_FIELDS = [
-        { key: 'mode' }, // 分段控件（本地 / 云端）
+        { key: 'mode' }, // 分段控件（本地 / 云端 / Obsidian）
         { key: 'localRoot' }, // 文本输入
         { key: 'url' }, // 文本输入
         { key: 'username' }, // 文本输入
@@ -154,6 +202,10 @@
         { key: 'timeout' }, // 数字输入
         { key: 'retries' }, // 数字输入
         { key: 'insecureTls', boolean: true }, // 复选框
+        { key: 'obsidianUrl' }, // Obsidian REST 原点（字面回环）
+        { key: 'obsidianFolder' }, // vault 内相对子目录
+        { key: 'obsidianTimeout' }, // 数字输入（1000–60000）
+        { key: 'obsidianAccess' }, // 下拉三选一 read|create|update
       ]
 
       // ── 面板 ───────────────────────────────────────────────────────────────
@@ -243,6 +295,7 @@
         var values = (ready && state.value) || {}
         var cloudValue = values.cloud || {}
         var localValue = values.local || {}
+        var obsidianValue = values.obsidian || {}
         var passwordSet = Boolean(status && status.ok && status.config && status.config.cloud && status.config.cloud.passwordSet)
 
         function current(key) {
@@ -269,6 +322,14 @@
               return cloudValue.retries === undefined ? 2 : cloudValue.retries
             case 'insecureTls':
               return cloudValue.insecureTls === true
+            case 'obsidianUrl':
+              return obsidianValue.url || ''
+            case 'obsidianFolder':
+              return obsidianValue.folder || ''
+            case 'obsidianTimeout':
+              return obsidianValue.timeoutMs === undefined ? 20000 : obsidianValue.timeoutMs
+            case 'obsidianAccess':
+              return obsidianValue.access || 'read'
             default:
               return ''
           }
@@ -306,6 +367,18 @@
             if (timeout < 1000 || timeout > 600000) found.timeout = '超时需在 1000–600000 毫秒之间'
             var retries = intOr(current('retries'), -1)
             if (retries < 0 || retries > 5) found.retries = '重试次数需在 0–5 之间'
+          } else if (mode === 'obsidian') {
+            // Obsidian：只校验四个公开字段（令牌来自启动环境，本页没有令牌输入项）。
+            // 各模式的校验互不触发：local / cloud 的规则只在对应模式检查。
+            var obsUrl = trimmed(current('obsidianUrl'))
+            if (!obsUrl) found.obsidianUrl = 'Obsidian 模式必须填写 REST 原点'
+            else if (!isLoopbackOrigin(obsUrl)) found.obsidianUrl = '必须是字面回环地址'
+            var obsFolder = trimmed(current('obsidianFolder'))
+            if (!isValidVaultRelative(obsFolder)) found.obsidianFolder = '必须是 vault 内相对子目录'
+            var obsTimeout = intOr(current('obsidianTimeout'), -1)
+            if (obsTimeout < 1000 || obsTimeout > 60000) found.obsidianTimeout = '超时需在 1000–60000 毫秒之间'
+            var obsAccess = current('obsidianAccess')
+            if (obsAccess !== 'read' && obsAccess !== 'create' && obsAccess !== 'update') found.obsidianAccess = '权限只能是 read / create / update'
           } else {
             // 留空是合法的：宿主会按 AGENTMEMORY_ROOT → 旧配置 localRoot → 默认路径解析。
             // 这里只校验"填了就必须是绝对路径"，与 lib/config.mjs 的规则保持一致。
@@ -346,6 +419,14 @@
           if (retries !== intOr(cloudValue.retries, 2)) ops.push({ op: 'set', path: ['cloud', 'retries'], value: retries })
           var insecure = current('insecureTls') === true
           if (insecure !== (cloudValue.insecureTls === true)) ops.push({ op: 'set', path: ['cloud', 'insecureTls'], value: insecure })
+          var obsUrl = trimmed(current('obsidianUrl'))
+          if (obsUrl !== trimmed(obsidianValue.url)) ops.push({ op: 'set', path: ['obsidian', 'url'], value: obsUrl })
+          var obsFolder = trimmed(current('obsidianFolder'))
+          if (obsFolder !== trimmed(obsidianValue.folder)) ops.push({ op: 'set', path: ['obsidian', 'folder'], value: obsFolder })
+          var obsTimeout = intOr(current('obsidianTimeout'), 20000)
+          if (obsTimeout !== intOr(obsidianValue.timeoutMs, 20000)) ops.push({ op: 'set', path: ['obsidian', 'timeoutMs'], value: obsTimeout })
+          var obsAccess = current('obsidianAccess') || 'read'
+          if (obsAccess !== (obsidianValue.access || 'read')) ops.push({ op: 'set', path: ['obsidian', 'access'], value: obsAccess })
           return ops
         }
 
@@ -380,7 +461,7 @@
               setPhase('saved')
               setToast({
                 kind: 'ok',
-                text: '已保存，后端已切换到「' + (mode === 'cloud' ? '云端（WebDAV）' : '本地目录') + '」模式',
+                text: '已保存，后端已切换到「' + (mode === 'cloud' ? '云端（WebDAV）' : mode === 'obsidian' ? 'Obsidian' : '本地目录') + '」模式',
               })
               setDraft(null)
               refreshStatus()
@@ -401,7 +482,7 @@
             return
           }
           setTest({ phase: 'running', text: '正在连接…' })
-          jpost('/test', {
+          var payload = {
             mode: current('mode'),
             local: { root: trimmed(current('localRoot')) },
             cloud: {
@@ -415,7 +496,18 @@
               insecureTls: current('insecureTls') === true,
             },
             write: writeTest === true,
-          })
+          }
+          if (current('mode') === 'obsidian') {
+            // Obsidian 只送四个公开字段，且永远不做 WebDAV 写探针。
+            payload.obsidian = {
+              url: trimmed(current('obsidianUrl')),
+              folder: trimmed(current('obsidianFolder')),
+              timeoutMs: intOr(current('obsidianTimeout'), 20000),
+              access: current('obsidianAccess') || 'read',
+            }
+            payload.write = false
+          }
+          jpost('/test', payload)
             .then(function (data) {
               if (data && data.ok) {
                 var bits = ['读取 ✓']
@@ -500,6 +592,7 @@
         function baselineFrom(v) {
           var cloud = (v && v.cloud) || {}
           var local = (v && v.local) || {}
+          var obsidian = (v && v.obsidian) || {}
           return {
             mode: v.mode || 'local',
             localRoot: trimmed(local.root || v.root || ''),
@@ -511,6 +604,10 @@
             timeout: String(intOr(cloud.timeoutMs, 20000)),
             retries: String(intOr(cloud.retries, 2)),
             insecureTls: cloud.insecureTls === true,
+            obsidianUrl: trimmed(obsidian.url),
+            obsidianFolder: trimmed(obsidian.folder),
+            obsidianTimeout: String(intOr(obsidian.timeoutMs, 20000)),
+            obsidianAccess: obsidian.access || 'read',
           }
         }
 
@@ -540,7 +637,7 @@
           h(
             'p',
             { key: 'd', className: 'desc' },
-            '本地模式读写本机目录；云端模式以 WebDAV 为真源，检索/列表走本地镜像缓存。切换后下一次工具调用立即生效，不需要重启。',
+            '本地模式读写本机目录；云端模式以 WebDAV 为真源，检索/列表走本地镜像缓存；Obsidian 模式经 Local REST API 访问 vault 内配置的子目录。切换后下一次工具调用立即生效，不需要重启。',
           ),
         ]
 
@@ -557,6 +654,7 @@
               { key: 'seg', 'data-aml-seg': '' },
               h('button', { type: 'button', 'data-on': mode === 'local' ? '1' : '0', onClick: function () { edit('mode', 'local') } }, '本地模式'),
               h('button', { type: 'button', 'data-on': mode === 'cloud' ? '1' : '0', onClick: function () { edit('mode', 'cloud') } }, '云端模式（WebDAV）'),
+              h('button', { type: 'button', 'data-on': mode === 'obsidian' ? '1' : '0', onClick: function () { edit('mode', 'obsidian') } }, 'Obsidian'),
             ),
           )
 
@@ -589,6 +687,64 @@
                       '当前生效值来自兼容字段 root：' + values.root + '。在上面填了新路径并保存后，local.root 优先生效。',
                     )
                   : null,
+              ),
+            )
+          } else if (mode === 'obsidian') {
+            children.push(
+              h(
+                'div',
+                { key: 'obsidian', 'data-aml-card': '' },
+                field({
+                  id: 'obsidianUrl',
+                  label: 'REST 原点',
+                  required: true,
+                  value: current('obsidianUrl'),
+                  placeholder: 'https://127.0.0.1:27124',
+                  hint: 'Obsidian Local REST API 的 REST 原点（不是 /mcp/）。令牌经启动环境 AGENTMEMORY_OBSIDIAN_TOKEN 提供，本页不输入令牌。',
+                  error: errors.obsidianUrl,
+                  onChange: function (v) { edit('obsidianUrl', v) },
+                }),
+                field({
+                  id: 'obsidianFolder',
+                  label: 'Vault 子目录',
+                  required: true,
+                  value: current('obsidianFolder'),
+                  placeholder: 'AgentMemory',
+                  hint: 'vault 内已存在的非根子目录（相对路径，如 AgentMemory）；不会自动创建目录。',
+                  error: errors.obsidianFolder,
+                  onChange: function (v) { edit('obsidianFolder', v) },
+                }),
+                h(
+                  'div',
+                  { 'data-aml-row': '' },
+                  field({
+                    id: 'obsidianTimeout',
+                    label: '请求超时（毫秒）',
+                    type: 'number',
+                    value: current('obsidianTimeout'),
+                    hint: '1000–60000，约束一次工具调用的整个网络操作',
+                    error: errors.obsidianTimeout,
+                    onChange: function (v) { edit('obsidianTimeout', v) },
+                  }),
+                  field({
+                    id: 'obsidianAccess',
+                    label: '请求权限上限',
+                    value: current('obsidianAccess'),
+                    options: [
+                      { value: 'read', label: 'read（只读）' },
+                      { value: 'create', label: 'create（允许创建）' },
+                      { value: 'update', label: 'update（允许更新）' },
+                    ],
+                    hint: '只是请求的权限上限，不代表实际写能力。',
+                    error: errors.obsidianAccess,
+                    onChange: function (v) { edit('obsidianAccess', v) },
+                  }),
+                ),
+                h(
+                  'p',
+                  { className: 'desc' },
+                  'Obsidian 模式只访问配置的 vault 子目录：不跑本地 publish、不做镜像刷新。实际写能力另行验证，令牌不进入本页。',
+                ),
               ),
             )
           } else {
@@ -736,7 +892,10 @@
                     '同时测试写入',
                   )
                 : null,
-              h('button', { type: 'button', 'data-aml-btn': '', onClick: forceRefresh }, mode === 'cloud' ? '立即刷新镜像' : '刷新状态'),
+              // Obsidian 不做 WebDAV 写探针，也没有镜像可刷新 —— 刷新按钮整颗不显示。
+              mode !== 'obsidian'
+                ? h('button', { type: 'button', 'data-aml-btn': '', onClick: forceRefresh }, mode === 'cloud' ? '立即刷新镜像' : '刷新状态')
+                : null,
             ),
           )
 
@@ -757,34 +916,62 @@
           }
           if (status.ok === true) {
             var s = status.status || {}
+            // 配置里存了 obsidian 字段但当前不是 obsidian 模式：只展示非秘密配置摘要。
+            var cfgObsidian = status.config && status.config.obsidian ? status.config.obsidian : null
             children.push(
               h(
                 'div',
                 { key: 'status', 'data-aml-card': '' },
-                h('div', { style: { fontWeight: 600, fontSize: '12.5px' } }, '当前状态 · ' + (s.mode === 'cloud' ? '云端（WebDAV）' : '本地目录')),
+                h('div', { style: { fontWeight: 600, fontSize: '12.5px' } }, '当前状态 · ' + (s.mode === 'cloud' ? '云端（WebDAV）' : s.mode === 'obsidian' ? 'Obsidian' : '本地目录')),
                 h(
                   'div',
                   { 'data-aml-kv': '' },
-                  h('span', null, '文件数'),
-                  h('span', null, String(s.files || 0) + '（.md ' + String(s.markdownFiles || 0) + '）'),
-                  h('span', null, s.mode === 'cloud' ? 'WebDAV' : '库根'),
-                  h('span', { 'data-aml-mono': '' }, s.mode === 'cloud' ? String(s.url || '') : String(s.root || '')),
+                  s.mode !== 'obsidian' ? h('span', null, '文件数') : null,
+                  s.mode !== 'obsidian' ? h('span', null, String(s.files || 0) + '（.md ' + String(s.markdownFiles || 0) + '）') : null,
+                  s.mode === 'cloud' ? h('span', null, 'WebDAV') : null,
+                  s.mode === 'cloud' ? h('span', { 'data-aml-mono': '' }, String(s.url || '')) : null,
                   s.mode === 'cloud' ? h('span', null, '本地镜像') : null,
                   s.mode === 'cloud' ? h('span', { 'data-aml-mono': '' }, String(s.mirror || '')) : null,
                   s.mode === 'cloud' ? h('span', null, '上次同步') : null,
                   s.mode === 'cloud' ? h('span', null, fmtTime(s.lastSyncAt)) : null,
                   s.mode === 'cloud' ? h('span', null, '密码') : null,
                   s.mode === 'cloud' ? h('span', null, s.passwordSet ? '已保存' : '未保存') : null,
-                  s.mode !== 'cloud' && s.rootSource ? h('span', null, '来源') : null,
-                  s.mode !== 'cloud' && s.rootSource ? h('span', null, String(s.rootSource)) : null,
+                  s.mode !== 'cloud' && s.mode !== 'obsidian' && s.rootSource ? h('span', null, '来源') : null,
+                  s.mode !== 'cloud' && s.mode !== 'obsidian' && s.rootSource ? h('span', null, String(s.rootSource)) : null,
+                  s.mode === 'obsidian' ? h('span', null, 'REST 原点') : null,
+                  s.mode === 'obsidian' ? h('span', { 'data-aml-mono': '' }, String(s.url || '')) : null,
+                  s.mode === 'obsidian' ? h('span', null, 'Vault 目录') : null,
+                  s.mode === 'obsidian' ? h('span', { 'data-aml-mono': '' }, String(s.folder || '')) : null,
+                  s.mode === 'obsidian' ? h('span', null, '请求权限') : null,
+                  s.mode === 'obsidian' ? h('span', null, String(s.access || 'read')) : null,
+                  s.mode === 'obsidian' ? h('span', null, '超时') : null,
+                  s.mode === 'obsidian' ? h('span', null, String(s.timeoutMs === undefined ? '' : s.timeoutMs) + ' ms') : null,
                 ),
+                cfgObsidian && s.mode !== 'obsidian'
+                  ? h(
+                      'div',
+                      { 'data-aml-note': 'info' },
+                      'Obsidian 配置（当前未启用）：' +
+                        (trimmed(cfgObsidian.url) || '未填') +
+                        ' · ' +
+                        (trimmed(cfgObsidian.folder) || '未填') +
+                        ' · 权限 ' +
+                        String(cfgObsidian.access || 'read') +
+                        ' · ' +
+                        String(cfgObsidian.timeoutMs === undefined ? 20000 : cfgObsidian.timeoutMs) +
+                        ' ms',
+                    )
+                  : null,
+                s.mode === 'obsidian' && s.writeCapability ? h('div', { 'data-aml-note': 'info' }, writeCapabilityNote(s.writeCapability)) : null,
                 s.warning
                   ? h('div', { 'data-aml-note': 'bad' }, (s.warning.code ? s.warning.code + '：' : '') + String(s.warning.message || ''))
                   : null,
                 s.lastError
                   ? h('div', { 'data-aml-note': 'bad' }, (s.lastError.code ? s.lastError.code + '：' : '') + String(s.lastError.message || ''))
                   : null,
-                s.publish && s.publish.supported === false ? h('div', { 'data-aml-note': 'info' }, '云端模式不跑本地 publish（索引/服务健康/备份在库主机上做）') : null,
+                s.publish && s.publish.supported === false
+                  ? h('div', { 'data-aml-note': 'info' }, s.mode === 'obsidian' ? 'Obsidian 模式不跑本地 publish 脚本' : '云端模式不跑本地 publish（索引/服务健康/备份在库主机上做）')
+                  : null,
               ),
             )
           } else if (!status.errors) {
@@ -797,16 +984,29 @@
         return h('div', { 'data-aml-panel': '' }, children)
       }
 
-      /** 一个带标签/提示/错误行的输入框。 */
+      /** 一个带标签/提示/错误行的输入框（传 options 时渲染成 <select> 三选一）。 */
       function field(props) {
-        var input = h('input', {
-          type: props.type || 'text',
-          value: props.value === undefined || props.value === null ? '' : String(props.value),
-          placeholder: props.placeholder || '',
-          onChange: function (event) {
-            props.onChange(event.target.value)
-          },
-        })
+        var input = props.options
+          ? h(
+              'select',
+              {
+                value: props.value === undefined || props.value === null ? '' : String(props.value),
+                onChange: function (event) {
+                  props.onChange(event.target.value)
+                },
+              },
+              props.options.map(function (option) {
+                return h('option', { value: option.value, key: option.value }, option.label)
+              }),
+            )
+          : h('input', {
+              type: props.type || 'text',
+              value: props.value === undefined || props.value === null ? '' : String(props.value),
+              placeholder: props.placeholder || '',
+              onChange: function (event) {
+                props.onChange(event.target.value)
+              },
+            })
         return h(
           'div',
           { 'data-aml-field': '', key: props.id },

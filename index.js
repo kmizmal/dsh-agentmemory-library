@@ -1,9 +1,11 @@
 /**
  * dsh-agentmemory-library —— 把本机 AgentMemory 资料库的读写注册成原生 DSH 工具。
  *
- * 双模式（0.3.0 起）：
+ * 三种模式（双模式 0.3.0 起；obsidian 为第三后端，本阶段只读）：
  * - `mode=local`：读写都在本机目录（旧行为，配置项 `root` 继续有效）。
  * - `mode=cloud`：真源在 WebDAV，读写走云端；检索/列表/读取走本地镜像缓存。
+ * - `mode=obsidian`：真源在 Obsidian vault 的配置子目录，经 Local REST API 只读访问；
+ *   令牌/绑定原点只来自启动环境，写入按阶段过闸（首阶段 fail-closed）。
  *   切换只改 `mode`，下一次工具调用就换后端，不用重启。
  *
  * 三条硬约束（都是 0.2.1-rc.5 上的实测结论，不是推测）：
@@ -23,6 +25,7 @@ import { runPublish } from './lib/publish.mjs'
 import {
   MODE_CLOUD,
   MODE_LOCAL,
+  MODE_OBSIDIAN,
   defaultPublishScript,
   inspectConfig,
   readConfig,
@@ -31,6 +34,7 @@ import {
   signatureOf,
 } from './lib/config.mjs'
 import { BackendPool } from './lib/backend.mjs'
+import { makeWriteBeforeSend } from './lib/write-guard.mjs'
 import { createApiHandler } from './lib/api.mjs'
 
 export const name = 'dsh-agentmemory-library'
@@ -53,10 +57,12 @@ export const SETTINGS_NS = 'agentmemory-library'
  */
 export const Config = z.object({
   mode: z
-    .union([z.const(MODE_LOCAL), z.const(MODE_CLOUD)])
+    .union([z.const(MODE_LOCAL), z.const(MODE_CLOUD), z.const(MODE_OBSIDIAN)])
     .default(MODE_LOCAL)
     .volatile()
-    .description('存储模式：local=本机目录；cloud=WebDAV 云端（检索走本地镜像缓存）'),
+    .description(
+      '存储模式：local=本机目录；cloud=WebDAV 云端（检索走本地镜像缓存）；obsidian=Obsidian Local REST API（vault 内配置的子目录）',
+    ),
 
   root: z
     .string()
@@ -108,6 +114,39 @@ export const Config = z.object({
       .description('云端模式：单次 WebDAV 请求超时（毫秒）'),
     retries: z.natural().min(0).max(5).default(2).volatile().description('云端模式：网络类失败重试次数'),
     insecureTls: z.boolean().default(false).volatile().description('云端模式：跳过 TLS 证书校验（自签名/内网服务器才开）'),
+  }),
+
+  /**
+   * Obsidian 模式的四个公开字段。令牌与绑定原点只来自受信任的启动环境
+   * （AGENTMEMORY_OBSIDIAN_TOKEN / _TOKEN_ORIGIN，成对），**绝不**加进设置表单。
+   */
+  obsidian: z.object({
+    url: z
+      .string()
+      .default('')
+      .volatile()
+      .description(
+        'Obsidian 模式：Local REST API 原点（REST，不是 /mcp/），只接受字面回环 https://127.0.0.1:<端口> 或 https://[::1]:<端口>，必填',
+      ),
+    folder: z
+      .string()
+      .default('')
+      .volatile()
+      .description('Obsidian 模式：vault 内的非根子目录（vault 相对路径，例如 AgentMemory），必填；只连这个子目录，不回退整库'),
+    timeoutMs: z
+      .natural()
+      .min(1_000)
+      .max(60_000)
+      .default(20_000)
+      .volatile()
+      .description('Obsidian 模式：一次工具调用整个网络操作的超时（毫秒）'),
+    access: z
+      .union([z.const('read'), z.const('create'), z.const('update')])
+      .default('read')
+      .volatile()
+      .description(
+        'Obsidian 模式：请求权限上限（read=只读；create/update 按阶段过闸）——请求权限上限 ≠ 实际写能力，实际写能力未验证前一律只读',
+      ),
   }),
 
   /** 收尾脚本（与 cron 共用同一份，不重写）。云端模式下不跑（见 library_publish 的说明）。 */
@@ -164,7 +203,7 @@ function mergeConfig(under = {}, over = {}) {
     const out = { ...a }
     for (const [key, value] of Object.entries(b)) {
       if (value === undefined) continue
-      out[key] = key === 'cloud' || key === 'local' ? { ...(a?.[key] ?? {}), ...value } : value
+      out[key] = key === 'cloud' || key === 'local' || key === 'obsidian' ? { ...(a?.[key] ?? {}), ...value } : value
     }
     return out
   }
@@ -212,9 +251,13 @@ export function apply(ctx, config = {}) {
     return inspectConfig(merged, { legacy: readLegacyFile() })
   }
 
-  /** 配置变了就换后端；后端自己负责"根不存在/连不上"的可读报错。 */
-  const currentBackend = () => {
-    const inspection = currentInspection()
+  /**
+   * 按体检取后端（不 ready）。可用性检查移到了每个工具 execute 内的
+   * `await backend.ensureReady()`：local/cloud 的 ensureReady 是同步的，await 无害；
+   * obsidian 的 ready 是异步契约，必须真正被等待 —— 不能让 stdio/宿主拿到一个
+   * 还没完成初始化的后端。
+   */
+  const backendFor = (inspection) => {
     if (!inspection.ok) {
       const detail = inspection.errors.map((e) => `${e.label}：${e.message}`).join('；')
       const error = new LibraryError('CONFIG_INVALID', `配置不完整或不合法 —— ${detail}`)
@@ -223,9 +266,11 @@ export function apply(ctx, config = {}) {
     }
     const effective = inspection.effective ?? resolveEffective(inspection.cfg, { legacy: readLegacyFile() })
     const backend = pool.get(effective, signatureOf(effective))
-    backend.ensureReady()
     return { effective, backend, inspection }
   }
+
+  /** 配置变了就换后端；后端自己负责"根不存在/连不上"的可读报错。 */
+  const currentBackend = () => backendFor(currentInspection())
 
   const register = (toolName, definition) => {
     try {
@@ -263,6 +308,7 @@ export function apply(ctx, config = {}) {
     async execute(args) {
       try {
         const { backend, inspection } = currentBackend()
+        await backend.ensureReady()
         const limit = args.limit ?? inspection.cfg.defaultLimit
         const r = await backend.search(args.query, {
           titlesOnly: Boolean(args.titlesOnly),
@@ -293,6 +339,7 @@ export function apply(ctx, config = {}) {
     async execute(args) {
       try {
         const { backend } = currentBackend()
+        await backend.ensureReady()
         const r = await backend.list(args.dir ?? '', { limit: args.limit ?? 50 })
         return jsonText({
           ok: true,
@@ -322,6 +369,7 @@ export function apply(ctx, config = {}) {
     async execute(args) {
       try {
         const { backend, inspection } = currentBackend()
+        await backend.ensureReady()
         const r = await backend.read(args.path, { lines: args.lines, maxBytes: inspection.cfg.maxReadBytes })
         return jsonText({ ok: true, ...where(backend), ...r })
       } catch (e) {
@@ -341,7 +389,9 @@ export function apply(ctx, config = {}) {
   async function maybePublish(flag, backend, inspection) {
     if (!flag) return undefined
     if (!backend.publishSupported) {
-      return failure('PUBLISH_CLOUD_UNSUPPORTED', backend.publishNote, { mode: backend.mode })
+      // Obsidian 模式的发布错误不落 cloud 分支：真源在 vault，publish 不适用
+      const code = backend.mode === MODE_OBSIDIAN ? 'PUBLISH_OBSIDIAN_UNSUPPORTED' : 'PUBLISH_CLOUD_UNSUPPORTED'
+      return failure(code, backend.publishNote, { mode: backend.mode })
     }
     try {
       return await runPublish(inspection.cfg.publish.script, [], { timeoutMs: inspection.cfg.publish.timeoutMs })
@@ -352,6 +402,12 @@ export function apply(ctx, config = {}) {
 
   /** 写库之后的提示。检索面不读索引，所以「不 publish 就搜不到」是错的。 */
   const writeHint = (changed, published, backend) => {
+    if (backend.mode === MODE_OBSIDIAN) {
+      // Obsidian 模式不出现 WebDAV 文案，publish 不可用也只作中性提示（不把已成功的写报成失败）
+      const tail = published && !published.ok ? `；publish 在此模式不适用（${published.code ?? '未知原因'}）` : ''
+      if (!changed) return `内容与服务端一致，未改动文件${tail}`
+      return `已写入 Obsidian vault（未发布——publish 不适用）${tail}。检索不读索引，新内容立即可搜`
+    }
     const cloudTail = backend.mode === 'cloud' ? '；已写入 WebDAV（本地镜像同步更新）' : ''
     const tail = published
       ? published.ok
@@ -377,17 +433,24 @@ export function apply(ctx, config = {}) {
       path: str('库内相对路径，例如 主题/新主题.md；不接受绝对路径与 ..'),
       content: str('完整文件内容（markdown 建议带 frontmatter）'),
       mode: str('overwrite（默认，整份替换）| create（不存在才写）| append（追加）', false),
+      ifMatch: str('Obsidian 条件更新阶段专用；当前版本更新未开放（本地/云端忽略）', false),
       publish: bool('写成功后顺带跑一次 library_publish 重建索引（默认 false：检索不需要它）'),
     },
     output: textOutput,
     async execute(args) {
       try {
-        const { backend, inspection } = currentBackend()
-        const mode = args.mode ?? 'overwrite'
-        if (!['overwrite', 'create', 'append'].includes(mode)) {
+        const { backend, inspection, effective } = currentBackend()
+        await backend.ensureReady()
+        // obsidian 后端有自己的 mode 语义（缺省按 create；overwrite/append 属更新闸拒绝；
+        // 非法值由后端报 BAD_MODE）——原样透传，入口不做枚举校验；local/cloud 保持
+        // 历史行为：缺省 overwrite + 入口层 BAD_MODE 校验。
+        const mode = backend.mode === MODE_OBSIDIAN ? args.mode : args.mode ?? 'overwrite'
+        if (backend.mode !== MODE_OBSIDIAN && !['overwrite', 'create', 'append'].includes(mode)) {
           throw new LibraryError('BAD_MODE', `mode 只能是 overwrite / create / append，收到 ${mode}`)
         }
-        const r = await backend.write(args.path, args.content, { mode })
+        // 发送前守卫：写排队期间配置变了就退役旧实例并取消本次写入（旧请求不得发往旧目标）
+        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature: signatureOf(effective) })
+        const r = await backend.write(args.path, args.content, { mode, ifMatch: args.ifMatch, beforeSend })
         const published = await maybePublish(Boolean(args.publish), backend, inspection)
         return jsonText({
           ok: true,
@@ -416,17 +479,23 @@ export function apply(ctx, config = {}) {
       newString: str('替换成的新文本；纯删除请传空串'),
       all: bool('允许替换全部命中（默认 false：命中不唯一就报错，避免改错地方）'),
       count: num('要求命中的次数，不符则拒绝（可选，用于语义自检）'),
+      ifMatch: str('Obsidian 条件更新阶段专用；当前版本更新未开放（本地/云端忽略）', false),
       publish: bool('替换成功后顺带跑一次 library_publish 重建索引（默认 false：检索不需要它）'),
     },
     output: textOutput,
     async execute(args) {
       try {
-        const { backend, inspection } = currentBackend()
+        const { backend, inspection, effective } = currentBackend()
+        await backend.ensureReady()
+        // 发送前守卫：同 library_write（排队期间配置变化 → 退役旧实例并取消）
+        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature: signatureOf(effective) })
         const r = await backend.replace(args.path, {
           oldString: args.oldString,
           newString: args.newString,
           all: Boolean(args.all),
           count: args.count,
+          ifMatch: args.ifMatch,
+          beforeSend,
         })
         const published = await maybePublish(Boolean(args.publish), backend, inspection)
         return jsonText({
@@ -448,7 +517,7 @@ export function apply(ctx, config = {}) {
       '可选收尾：重建 _索引.md / _index.json、检查 copyparty 服务健康、核对每日备份时效。' +
       '写库**不需要**它（检索面每次现扫）；只有想让 Obsidian 索引页 / CLI --index、--list 的元数据' +
       '立刻跟上时才跑，攒几处改动后一次即可。等价于手工跑 scripts/publish.sh。' +
-      '退出码 0 成功 / 1 索引失败 / 2 服务异常或备份过期。仅本地模式可用（云端模式真源在服务端）。',
+      '退出码 0 成功 / 1 索引失败 / 2 服务异常或备份过期。仅本地模式可用（云端真源在服务端，Obsidian 真源在 vault）。',
     parameters: {
       check: bool('只体检（列最近 15 分钟改动），不重建索引'),
       noVerify: bool('跳过服务与备份检查（copyparty 没跑时）'),
@@ -457,8 +526,11 @@ export function apply(ctx, config = {}) {
     async execute(args) {
       try {
         const { backend, inspection } = currentBackend()
+        await backend.ensureReady()
         if (!backend.publishSupported) {
-          return jsonText({ ...failure('PUBLISH_CLOUD_UNSUPPORTED', backend.publishNote), mode: 'cloud' })
+          // 按 backend.mode 区分错误码：obsidian 不落 cloud 分支
+          const code = backend.mode === MODE_OBSIDIAN ? 'PUBLISH_OBSIDIAN_UNSUPPORTED' : 'PUBLISH_CLOUD_UNSUPPORTED'
+          return jsonText({ ...failure(code, backend.publishNote), mode: backend.mode })
         }
         const extra = []
         if (args.check) extra.push('--check')
@@ -476,10 +548,11 @@ export function apply(ctx, config = {}) {
   // ── library_status ────────────────────────────────────────────────────────
   register('library_status', {
     description:
-      '看资料库当前走哪条后端（local / cloud）、库根或镜像目录在哪、云端连接与最近一次同步的状态。' +
-      '排查「为什么读不到/写不进去」「设置改了有没有生效」时先调它；probe=true 会真的去连一次 WebDAV。',
+      '看资料库当前走哪条后端（local / cloud / obsidian）、库根/镜像/子目录在哪、云端连接与最近一次同步的状态。' +
+      '排查「为什么读不到/写不进去」「设置改了有没有生效」时先调它；probe=true 会真的去连一次服务端' +
+      '（云端 PROPFIND / Obsidian 只读探测），probe=false 恒零出站。',
     parameters: {
-      probe: bool('云端模式下真的发一次 PROPFIND 探活（默认 false，只看本地状态）'),
+      probe: bool('真的发一次探活：云端 PROPFIND / Obsidian 只读探测（默认 false，不出站）'),
     },
     output: textOutput,
     isConcurrencySafe: () => true,
@@ -504,13 +577,22 @@ export function apply(ctx, config = {}) {
             retries: inspection.cfg.cloud.retries,
             insecureTls: inspection.cfg.cloud.insecureTls,
           },
+          // 四个公开字段；令牌/绑定原点只来自启动环境，绝不出现
+          obsidian: {
+            url: inspection.cfg.obsidian.url,
+            folder: inspection.cfg.obsidian.folder,
+            timeoutMs: inspection.cfg.obsidian.timeoutMs,
+            access: inspection.cfg.obsidian.access,
+          },
           errors: inspection.errors,
           warnings: inspection.warnings,
         }
         if (!inspection.ok) {
           return jsonText({ ok: false, code: 'CONFIG_INVALID', config: configView })
         }
-        const { backend } = currentBackend()
+        // 例外规则：不经显式 ensureReady —— status 内部自带零出站校验，
+        // probe=false 时绝不发请求（obsidian 的异步 ready 由 status 自己 await）。
+        const { backend } = backendFor(inspection)
         const status = await backend.status({ probe: Boolean(args.probe) })
         return jsonText({ ok: true, ...status, config: configView })
       } catch (e) {
@@ -562,7 +644,7 @@ export function apply(ctx, config = {}) {
           '',
           // ⚠️ 这段文本只在 apply() 时算一次，模式/库根在设置里改了不会自动重算。
           //    所以这里**不写**具体后端（写死了会误导模型），让它去问 library_status。
-          '当前走本地目录还是 WebDAV、库根/镜像在哪：调 `library_status`（模式可在设置里切换，这段说明是静态的）。',
+          '当前走本地目录、WebDAV 云端还是 Obsidian vault、库根/镜像/子目录在哪：调 `library_status`（模式可在设置里切换，这段说明是静态的）。',
           '',
           '这台机器上真实发生过的事记在这里：某块硬盘为什么掉盘、某个私有协议字节是什么、',
           '某个改动"改了没生效"的真正原因、用户的协作偏好。训练数据里没有这些 ——',
@@ -573,7 +655,7 @@ export function apply(ctx, config = {}) {
           '| `library_search` | 全文检索，多词 AND，可带 tag / titlesOnly |',
           '| `library_list` | 列目录（带摘要）或不传 dir 看最近改动 |',
           '| `library_read` | 读一篇（返回 frontmatter + 带行号正文），可用 lines 取区间 |',
-          '| `library_write` | 写库/写云端（只能落在库根内）；**写完不必** publish，检索立刻能搜到 |',
+          '| `library_write` | 写库/写云端（只能落在库根内）；**写完不必** publish，检索立刻能搜到；Obsidian 模式默认只读 |',
           '| `library_replace` | 精准替换一处文本（改大文件用这个，别整份重写） |',
           '| `library_publish` | 重建索引 + 服务健康 + 备份时效（仅本地模式） |',
           '| `library_status` | 当前走哪条后端、云端连不连得上、镜像同步时间 |',
@@ -601,7 +683,9 @@ export function apply(ctx, config = {}) {
     const whereText =
       inspection.cfg.mode === MODE_CLOUD
         ? `cloud ${effective?.cloud.host || '(未配置)'} → 镜像 ${effective?.cloud.cacheDir || '(未配置)'}`
-        : `local ${effective?.local.root || '(未配置)'}`
+        : inspection.cfg.mode === MODE_OBSIDIAN
+          ? `obsidian ${effective?.obsidian.origin || effective?.obsidian.url || '(未配置)'} → 子目录 ${effective?.obsidian.folder || '(未配置)'}`
+          : `local ${effective?.local.root || '(未配置)'}`
     logger?.info?.(`ready; mode=${inspection.cfg.mode} ${whereText}`)
   } catch (e) {
     logger?.warn?.(`状态检查失败（不影响工具注册）：${e?.message ?? e}`)

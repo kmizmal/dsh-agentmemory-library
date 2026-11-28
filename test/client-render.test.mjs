@@ -176,10 +176,40 @@ const type = async (win, input, value) => {
 const byText = (win, selector, text) =>
   [...win.document.querySelectorAll(selector)].find((node) => node.textContent.trim() === text)
 
+const choose = async (win, select, value) => {
+  const setter = Object.getOwnPropertyDescriptor(win.HTMLSelectElement.prototype, 'value').set
+  await act(async () => {
+    setter.call(select, value)
+    select.dispatchEvent(new win.Event('change', { bubbles: true }))
+  })
+  await flush()
+}
+
 /** 保存按钮 / 未保存提示 —— 需求 2、3 的两个观测点。 */
 const saveButton = (win) => byText(win, '[data-aml-btn]', '保存设置')
 const isDirty = (win) => Boolean(win.document.querySelector('[data-aml-dirty]'))
 const dirtyText = (win) => (win.document.querySelector('[data-aml-dirty]') || {}).textContent || ''
+
+/** Obsidian 模式的 /status 载荷（与 api.mjs 线程共享的契约）。 */
+const OBSIDIAN_STATUS = {
+  ok: true,
+  mode: 'obsidian',
+  config: {
+    mode: 'obsidian',
+    local: { configured: '', effectiveRoot: '', source: '默认路径' },
+    cloud: { passwordSet: false },
+    obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 20000, access: 'create' },
+  },
+  status: {
+    mode: 'obsidian',
+    url: 'https://127.0.0.1:27124',
+    folder: 'AgentMemory',
+    timeoutMs: 20000,
+    access: 'create',
+    writeCapability: { requested: 'create', create: false, update: false, scopeDeclared: false, verified: false, reason: '写能力未通过隔离实证' },
+    publish: { supported: false },
+  },
+}
 
 it('默认本地模式：只显示库根目录，状态卡出现生效路径', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -504,5 +534,198 @@ it('保存失败：按钮保持启用、提示保留、草稿不丢', async () =
   assert.equal(isDirty(win), true, '失败后未保存提示必须还在')
   assert.equal(saveButton(win).disabled, false, '失败后保存按钮必须还能再点')
   assert.equal(input.value, '/tmp/will-fail', '草稿不能丢')
+  await act(async () => root.unmount())
+})
+
+// ── Obsidian 模式（第三后端）─────────────────────────────────────────────────
+
+const obsidianInputs = (win) => {
+  const inputs = [...win.document.querySelectorAll('[data-aml-field] input')]
+  return {
+    url: inputs.find((node) => node.getAttribute('placeholder') === 'https://127.0.0.1:27124'),
+    folder: inputs.find((node) => node.getAttribute('placeholder') === 'AgentMemory'),
+    timeout: inputs.find((node) => node.getAttribute('type') === 'number'),
+  }
+}
+
+it('Obsidian 模式：分段控件第三项，渲染四个公开字段；不显示写探针与镜像刷新', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { win, slots } = setup()
+  const root = createRoot(win.document.getElementById('root'))
+  await act(async () => {
+    root.render(slots.components[0]())
+  })
+  await flush()
+  assert.equal(win.document.querySelectorAll('[data-aml-seg] button').length, 3, '分段控件应有三项')
+
+  await click(win, byText(win, '[data-aml-seg] button', 'Obsidian'))
+  const text = win.document.body.textContent
+  assert.match(text, /REST 原点/)
+  assert.match(text, /Vault 子目录/)
+  assert.match(text, /请求超时（毫秒）/)
+  assert.match(text, /请求权限上限/)
+  // 沿用 field() 组件的提示：原点不是 /mcp/，令牌经启动环境提供
+  assert.match(text, /不是 \/mcp\//)
+  assert.match(text, /令牌经启动环境/)
+  // local / cloud 字段不出现
+  assert.equal(text.includes('库根目录'), false)
+  assert.equal(text.includes('WebDAV 地址'), false)
+  // obsidian 模式下没有 WebDAV 写探针复选框，也没有镜像刷新按钮
+  assert.equal(text.includes('同时测试写入'), false)
+  assert.equal(text.includes('立即刷新镜像'), false)
+  assert.ok(byText(win, '[data-aml-btn]', '测试连接'), '测试连接按钮保留')
+
+  const { url, folder, timeout } = obsidianInputs(win)
+  assert.ok(url && folder && timeout, '应有 url/folder/timeout 三个输入框')
+  // access 是三选一 select
+  const select = win.document.querySelector('[data-aml-field] select')
+  assert.ok(select, 'access 应渲染成 select')
+  assert.deepEqual([...select.options].map((o) => o.value), ['read', 'create', 'update'])
+  await act(async () => root.unmount())
+})
+
+it('Obsidian 校验：非法 url / 非法 folder 报字段级错误；合法后保存产生 obsidian.* set', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { win, slots, calls } = setup()
+  const root = createRoot(win.document.getElementById('root'))
+  await act(async () => {
+    root.render(slots.components[0]())
+  })
+  await flush()
+  await click(win, byText(win, '[data-aml-seg] button', 'Obsidian'))
+  const { url, folder, timeout } = obsidianInputs(win)
+  assert.ok(url && folder && timeout, '缺少 obsidian 输入框')
+
+  // 非法 url（非字面回环）+ 非法 folder（绝对路径）
+  await type(win, url, 'https://dav.example.com/mcp/')
+  await type(win, folder, '/abs/path')
+  await click(win, byText(win, '[data-aml-btn]', '保存设置'))
+  let text = win.document.body.textContent
+  assert.match(text, /必须是字面回环地址/)
+  assert.match(text, /必须是 vault 内相对子目录/)
+  assert.equal(calls.mutate.length, 0, '校验没过就不能写配置')
+
+  // 反斜杠 / .. 段 / 点开头的段同样拒绝
+  await type(win, folder, 'a\\b')
+  await click(win, byText(win, '[data-aml-btn]', '保存设置'))
+  assert.match(win.document.body.textContent, /必须是 vault 内相对子目录/)
+  await type(win, folder, 'AgentMemory/../etc')
+  await click(win, byText(win, '[data-aml-btn]', '保存设置'))
+  assert.match(win.document.body.textContent, /必须是 vault 内相对子目录/)
+
+  // 超时范围 1000–60000
+  await type(win, url, 'https://[::1]:27124')
+  await type(win, folder, 'AgentMemory')
+  await type(win, timeout, '500')
+  await click(win, byText(win, '[data-aml-btn]', '保存设置'))
+  assert.match(win.document.body.textContent, /超时需在 1000–60000 毫秒之间/)
+  assert.equal(calls.mutate.length, 0, '校验没过就不能写配置')
+
+  // 全部合法 + access 选 create → 保存成功，ops 是 obsidian.* 的 set
+  await type(win, timeout, '30000')
+  await choose(win, win.document.querySelector('[data-aml-field] select'), 'create')
+  await click(win, byText(win, '[data-aml-btn]', '保存设置'))
+  assert.equal(calls.mutate.length, 1, '应该提交一次')
+  const byPath = Object.fromEntries(calls.mutate[0].ops.map((op) => [op.path.join('.'), op.value]))
+  assert.equal(byPath.mode, 'obsidian')
+  assert.equal(byPath['obsidian.url'], 'https://[::1]:27124')
+  assert.equal(byPath['obsidian.folder'], 'AgentMemory')
+  assert.equal(byPath['obsidian.timeoutMs'], 30000)
+  assert.equal(byPath['obsidian.access'], 'create')
+  assert.match(win.document.body.textContent, /已保存，后端已切换到「Obsidian」模式/)
+
+  // 测试连接：obsidian 载荷发出，且永远不带 WebDAV 写探针
+  await click(win, byText(win, '[data-aml-btn]', '测试连接'))
+  const testCall = calls.fetch.find((call) => call.path.startsWith('/api/agentmemory-library/test'))
+  const body = JSON.parse(testCall.init.body)
+  assert.equal(body.mode, 'obsidian')
+  assert.deepEqual(body.obsidian, { url: 'https://[::1]:27124', folder: 'AgentMemory', timeoutMs: 30000, access: 'create' })
+  assert.equal(body.write, false, 'Obsidian 不做写探针')
+  await act(async () => root.unmount())
+})
+
+it('状态卡：obsidian 行渲染（原点/目录/权限/超时/写能力/publish 提示），绝不含令牌', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { win, slots } = setup({ status: OBSIDIAN_STATUS })
+  const root = createRoot(win.document.getElementById('root'))
+  await act(async () => {
+    root.render(slots.components[0]())
+  })
+  await flush()
+  const statusCard = [...win.document.querySelectorAll('[data-aml-card]')].find((node) =>
+    node.textContent.includes('当前状态 · Obsidian'),
+  )
+  assert.ok(statusCard, '应有 obsidian 状态卡')
+  const cardText = statusCard.textContent
+  assert.match(cardText, /REST 原点/)
+  assert.match(cardText, /https:\/\/127\.0\.0\.1:27124/)
+  assert.match(cardText, /Vault 目录/)
+  assert.match(cardText, /AgentMemory/)
+  assert.match(cardText, /请求权限/)
+  assert.match(cardText, /create/)
+  assert.match(cardText, /超时/)
+  assert.match(cardText, /20000 ms/)
+  // 写能力：措辞区分「配置允许」与「实际写能力未验证」
+  assert.match(cardText, /配置允许创建，实际写能力未验证/)
+  assert.match(cardText, /写能力未通过隔离实证/)
+  assert.match(cardText, /更新写入：未开放/)
+  // publish 不支持提示
+  assert.match(cardText, /Obsidian 模式不跑本地 publish 脚本/)
+  // 绝不渲染令牌或独占写声明
+  assert.equal(cardText.includes('令牌'), false)
+  assert.equal(cardText.includes('token'), false)
+  assert.equal(cardText.includes('AGENTMEMORY_OBSIDIAN'), false)
+  assert.equal(cardText.includes('EXCLUSIVE'), false)
+  await act(async () => root.unmount())
+})
+
+it('状态卡：非 obsidian 模式下配置了 obsidian → 展示「当前未启用」摘要', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { win, slots } = setup({
+    status: {
+      ok: true,
+      mode: 'local',
+      config: {
+        mode: 'local',
+        local: { configured: '/tmp/lib', effectiveRoot: '/tmp/lib', source: 'local.root' },
+        cloud: { passwordSet: false },
+        obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 20000, access: 'read' },
+      },
+      status: { mode: 'local', root: '/tmp/lib', files: 3, markdownFiles: 3, publish: { supported: true } },
+    },
+  })
+  const root = createRoot(win.document.getElementById('root'))
+  await act(async () => {
+    root.render(slots.components[0]())
+  })
+  await flush()
+  const text = win.document.body.textContent
+  assert.match(text, /Obsidian 配置（当前未启用）/)
+  assert.match(text, /https:\/\/127\.0\.0\.1:27124/)
+  assert.match(text, /AgentMemory/)
+  assert.match(text, /权限 read/)
+  assert.match(text, /当前状态 · 本地目录/)
+  await act(async () => root.unmount())
+})
+
+it('回归：local / cloud 模式不出现 Obsidian 字段，原有渲染不变', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { win, slots } = setup()
+  const root = createRoot(win.document.getElementById('root'))
+  await act(async () => {
+    root.render(slots.components[0]())
+  })
+  await flush()
+  let text = win.document.body.textContent
+  assert.equal(text.includes('REST 原点'), false)
+  assert.equal(text.includes('Vault 子目录'), false)
+  assert.match(text, /库根目录/)
+
+  await click(win, byText(win, '[data-aml-seg] button', '云端模式（WebDAV）'))
+  text = win.document.body.textContent
+  assert.match(text, /WebDAV 地址/)
+  assert.equal(text.includes('REST 原点'), false)
+  assert.equal(text.includes('Vault 子目录'), false)
+  assert.ok(byText(win, '[data-aml-btn]', '立即刷新镜像'), '云端模式的镜像刷新按钮仍在')
   await act(async () => root.unmount())
 })

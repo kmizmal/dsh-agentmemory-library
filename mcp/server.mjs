@@ -2,8 +2,8 @@
 /**
  * dsh-agentmemory-library 的 MCP 兼容层（stdio 传输，零依赖）。
  *
- * 它做的事只有一件：把本仓库 `lib/` 里现成的后端（LocalBackend / CloudBackend）
- * 暴露成 MCP 的七个工具，名字与 DSH 原生工具**完全同名**：
+ * 它做的事只有一件：把本仓库 `lib/` 里现成的后端（LocalBackend / CloudBackend /
+ * ObsidianBackend）暴露成 MCP 的七个工具，名字与 DSH 原生工具**完全同名**：
  *   library_search / library_list / library_read / library_write /
  *   library_replace / library_publish / library_status
  *
@@ -46,6 +46,14 @@ function configFromEnv(env = process.env) {
       retries: Number(pick('AGENTMEMORY_CLOUD_RETRIES') || 2),
       insecureTls: pick('AGENTMEMORY_CLOUD_INSECURE_TLS') === '1',
     },
+    // Obsidian 只收四个公开字段；令牌/绑定原点不进 config —— 后端构造时经
+    // resolveObsidianConfig 从启动环境自取（成对校验 + 原点绑定在那里做）。
+    obsidian: {
+      url: pick('AGENTMEMORY_OBSIDIAN_URL'),
+      folder: pick('AGENTMEMORY_OBSIDIAN_FOLDER'),
+      timeoutMs: Number(pick('AGENTMEMORY_OBSIDIAN_TIMEOUT_MS') || 20_000),
+      access: pick('AGENTMEMORY_OBSIDIAN_ACCESS') || 'read',
+    },
     publishScript: pick('AGENTMEMORY_PUBLISH_SCRIPT') || undefined,
     defaultLimit: Number(pick('AGENTMEMORY_DEFAULT_LIMIT') || 10),
     maxReadBytes: Number(pick('AGENTMEMORY_MAX_READ_BYTES') || 524_288),
@@ -71,7 +79,9 @@ function current() {
   if (cached.signature !== signature) {
     cached = { signature, backend: pool.get(effective, signature), effective }
   }
-  cached.backend.ensureReady()
+  // 不在这里 ensureReady：每个工具 run 自己 await backend.ensureReady()。
+  // obsidian 的 ready 是异步契约，必须真正被等待；library_status 例外
+  // （status 内部自带零出站校验，probe=false 不出站）。
   return cached
 }
 
@@ -110,6 +120,7 @@ const TOOLS = [
     },
     async run(args) {
       const { backend, effective } = current()
+      await backend.ensureReady()
       const r = await backend.search(args.query, {
         titlesOnly: Boolean(args.titlesOnly),
         tag: args.tag ?? '',
@@ -133,6 +144,7 @@ const TOOLS = [
     },
     async run(args) {
       const { backend } = current()
+      await backend.ensureReady()
       const r = await backend.list(args.dir ?? '', { limit: args.limit ?? 50 })
       return {
         ok: true,
@@ -159,6 +171,7 @@ const TOOLS = [
     },
     async run(args) {
       const { backend, effective } = current()
+      await backend.ensureReady()
       const r = await backend.read(args.path, { lines: args.lines, maxBytes: effective.maxReadBytes })
       return { ok: true, ...where(backend), ...r }
     },
@@ -175,15 +188,24 @@ const TOOLS = [
         path: { type: 'string', description: '库内相对路径，例如 主题/新主题.md；不接受绝对路径与 ..' },
         content: { type: 'string', description: '完整文件内容（markdown 建议带 frontmatter）' },
         mode: { type: 'string', enum: ['overwrite', 'create', 'append'], description: 'overwrite（默认）| create | append' },
+        ifMatch: { type: 'string', description: 'Obsidian 条件更新阶段专用；当前版本更新未开放（本地/云端忽略）' },
         publish: { type: 'boolean', description: '写成功后顺带跑一次 library_publish（默认 false）' },
       },
       required: ['path', 'content'],
     },
     async run(args) {
       const { backend, effective } = current()
-      const mode = args.mode ?? 'overwrite'
-      if (!['overwrite', 'create', 'append'].includes(mode)) throw fail('BAD_MODE', `mode 只能是 overwrite / create / append，收到 ${mode}`)
-      const r = await backend.write(args.path, args.content, { mode })
+      await backend.ensureReady()
+      // obsidian 后端有自己的 mode 语义（缺省按 create；overwrite/append 属更新闸拒绝；
+      // 非法值由后端报 BAD_MODE）——原样透传，入口不做枚举校验；local/cloud 保持
+      // 历史行为：缺省 overwrite + 入口层 BAD_MODE 校验。
+      const mode = backend.mode === 'obsidian' ? args.mode : args.mode ?? 'overwrite'
+      if (backend.mode !== 'obsidian' && !['overwrite', 'create', 'append'].includes(mode)) {
+        throw fail('BAD_MODE', `mode 只能是 overwrite / create / append，收到 ${mode}`)
+      }
+      // beforeSend 传 undefined：stdio 的配置来自启动 env，进程内不会变（DSH 宿主的
+      // 排队写窗口在 stdio 不存在），不存在「排队期间配置变化」要拦截。
+      const r = await backend.write(args.path, args.content, { mode, ifMatch: args.ifMatch, beforeSend: undefined })
       const published = await maybePublish(Boolean(args.publish), backend, effective)
       return { ok: true, ...where(backend), ...r, ...(published ? { publish: published } : {}), hint: writeHint(r.changed, published, backend) }
     },
@@ -202,17 +224,22 @@ const TOOLS = [
         newString: { type: 'string', description: '替换成的新文本；纯删除请传空串' },
         all: { type: 'boolean', description: '允许替换全部命中（默认 false：命中不唯一就报错）' },
         count: { type: 'number', description: '要求命中的次数，不符则拒绝（可选，用于语义自检）' },
+        ifMatch: { type: 'string', description: 'Obsidian 条件更新阶段专用；当前版本更新未开放（本地/云端忽略）' },
         publish: { type: 'boolean', description: '替换成功后顺带跑一次 library_publish（默认 false）' },
       },
       required: ['path', 'oldString', 'newString'],
     },
     async run(args) {
       const { backend, effective } = current()
+      await backend.ensureReady()
+      // beforeSend 传 undefined：同 library_write（stdio 配置来自启动 env，进程内不会变）
       const r = await backend.replace(args.path, {
         oldString: args.oldString,
         newString: args.newString,
         all: Boolean(args.all),
         count: args.count,
+        ifMatch: args.ifMatch,
+        beforeSend: undefined,
       })
       const published = await maybePublish(Boolean(args.publish), backend, effective)
       return { ok: true, ...where(backend), ...r, ...(published ? { publish: published } : {}), hint: writeHint(r.changed, published, backend) }
@@ -223,7 +250,7 @@ const TOOLS = [
     description:
       '重建 _索引.md / _index.json、检查 copyparty 服务健康、核对每日备份时效。写库不需要它；' +
       '只有想让 Obsidian 索引页 / CLI 元数据立刻跟上时才跑。退出码 0 成功 / 1 索引失败 / 2 服务异常或备份过期。' +
-      '仅本地模式可用（云端模式真源在服务端）。',
+      '仅本地模式可用（云端真源在服务端，Obsidian 真源在 vault）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -233,7 +260,12 @@ const TOOLS = [
     },
     async run(args) {
       const { backend, effective } = current()
-      if (!backend.publishSupported) return fail('PUBLISH_CLOUD_UNSUPPORTED', backend.publishNote, { mode: 'cloud' })
+      await backend.ensureReady()
+      if (!backend.publishSupported) {
+        // 按 backend.mode 区分错误码：obsidian 的发布错误不落 cloud 分支
+        const code = backend.mode === 'obsidian' ? 'PUBLISH_OBSIDIAN_UNSUPPORTED' : 'PUBLISH_CLOUD_UNSUPPORTED'
+        return fail(code, backend.publishNote, { mode: backend.mode })
+      }
       const extra = []
       if (args.check) extra.push('--check')
       if (args.noVerify) extra.push('--no-verify')
@@ -243,11 +275,12 @@ const TOOLS = [
   {
     name: 'library_status',
     description:
-      '看资料库当前走哪条后端（local / cloud）、库根或镜像目录在哪、云端连接与最近一次同步的状态。' +
-      '排查「为什么读不到/写不进去」时先调它；probe=true 会真的去连一次 WebDAV。',
+      '看资料库当前走哪条后端（local / cloud / obsidian）、库根/镜像/子目录在哪、云端连接与最近一次同步的状态。' +
+      '排查「为什么读不到/写不进去」时先调它；probe=true 会真的去连一次服务端（云端 PROPFIND / ' +
+      'Obsidian 只读探测），probe=false 恒零出站。',
     inputSchema: {
       type: 'object',
-      properties: { probe: { type: 'boolean', description: '云端模式下真的发一次 PROPFIND 探活' } },
+      properties: { probe: { type: 'boolean', description: '真的发一次探活：云端 PROPFIND / Obsidian 只读探测（默认 false，不出站）' } },
     },
     async run(args) {
       const { backend } = current()
@@ -258,7 +291,10 @@ const TOOLS = [
 
 async function maybePublish(flag, backend, effective) {
   if (!flag) return undefined
-  if (!backend.publishSupported) return fail('PUBLISH_CLOUD_UNSUPPORTED', backend.publishNote, { mode: backend.mode })
+  if (!backend.publishSupported) {
+    const code = backend.mode === 'obsidian' ? 'PUBLISH_OBSIDIAN_UNSUPPORTED' : 'PUBLISH_CLOUD_UNSUPPORTED'
+    return fail(code, backend.publishNote, { mode: backend.mode })
+  }
   try {
     return await runPublish(effective.publish.script, [], { timeoutMs: effective.publish.timeoutMs })
   } catch (e) {

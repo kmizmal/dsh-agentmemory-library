@@ -7,7 +7,10 @@
  * ERR_MODULE_NOT_FOUND。运行期 DSH 用 dsh-app-boot 的 HostResolvedRootInclude
  * 兜底到宿主 node_modules，这里用 registerHooks 复刻同一条解析路径。
  *
- * 不碰真库：DSH_TEST_TMP 下建一个临时库根，用插件配置 root 指过去。
+ * 不碰真库：os.tmpdir() 下建一个临时库根，用插件配置 root 指过去；并且启动时
+ * 清洗掉继承的全部 AGENTMEMORY_* 环境变量 —— 三次加载的配置都显式传入，绝不让
+ * 真实库根 / 云端 / Obsidian 凭据影响测试（尤其「库根不存在」用例会被
+ * AGENTMEMORY_ROOT 兜底劫持成真库）。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -16,9 +19,26 @@ import { createRequire, registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import os from 'node:os'
 
+// 封闭化：清掉继承的全部 AGENTMEMORY_*（真实库根、云端账号密码、Obsidian 令牌
+// 都不许进被测进程）。插件配置由本脚本显式构造，不依赖任何环境变量。
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith('AGENTMEMORY_')) delete process.env[key]
+}
+
 const hostRoot = path.resolve(
   process.env.DSH_HOST_MODULE_ROOT || '/root/.nvm/versions/node/v24.18.0/lib/node_modules/@deepseek-ai/dsh/node_modules',
 )
+// 前置核查：宿主模块根不存在就明确说「未运行：缺什么」，绝不带病往下跑，
+// 也绝不把脚本里写死的 Linux 默认路径当作本机可运行的证据。
+if (!fs.existsSync(path.join(hostRoot, 'host-test.mjs'))) {
+  console.error(
+    `[test-dsh-host] 未运行：缺 DSH 宿主模块根 —— ${hostRoot} 下没有 host-test.mjs。\n` +
+      '请设置 DSH_HOST_MODULE_ROOT 指向包含 @deepseek-ai/dsh 的 node_modules 目录\n' +
+      '（脚本默认的 Linux 路径只对原作者环境成立，不构成本机可运行的证据）。\n' +
+      'obsidian 宿主往返未运行：缺宿主模块根。',
+  )
+  process.exit(1)
+}
 const hostURL = pathToFileURL(path.join(hostRoot, 'host-test.mjs')).href
 const requireHost = createRequire(hostURL)
 const load = (name) => import(pathToFileURL(requireHost.resolve(name)).href)

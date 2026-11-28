@@ -10,9 +10,12 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { after, before, test } from 'node:test'
 import { createApiHandler } from '../lib/api.mjs'
-import { BackendPool } from '../lib/backend.mjs'
-import { inspectConfig, resolveEffective, readConfig, signatureOf } from '../lib/config.mjs'
+import { BackendPool, createBackend } from '../lib/backend.mjs'
+import { MODE_OBSIDIAN, inspectConfig, resolveEffective, readConfig, signatureOf } from '../lib/config.mjs'
+import { makeWriteBeforeSend } from '../lib/write-guard.mjs'
+import { LibraryError } from '../lib/paths.mjs'
 import { startFakeDav } from './helpers/fake-dav.mjs'
+import { startFakeObsidian } from './fixtures/obsidian.mjs'
 
 const work = mkdtempSync(join(tmpdir(), 'aml-api-'))
 let dav
@@ -278,4 +281,194 @@ test('后端池：同一份配置复用实例，配置一变就换新实例（�
   const three = pool.get(cloudEffective, signatureOf(cloudEffective))
   assert.notEqual(three, one)
   assert.equal(three.mode, 'cloud')
+})
+
+// ── Obsidian 模式：草稿试连、状态、刷新、写前守卫（任务 4 红灯清单）──────────
+
+const OBS_TOKEN = 'test-token'
+const OBS_FOLDER = 'AgentMemory'
+
+/** 设置 Obsidian 启动环境凭据，返回还原函数（测试后必须还原，避免污染其他用例与本机）。 */
+const withObsidianEnv = (origin, { allowHttp = '1' } = {}) => {
+  const saved = {
+    token: process.env.AGENTMEMORY_OBSIDIAN_TOKEN,
+    tokenOrigin: process.env.AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN,
+    allowHttp: process.env.AGENTMEMORY_OBSIDIAN_ALLOW_HTTP,
+  }
+  process.env.AGENTMEMORY_OBSIDIAN_TOKEN = OBS_TOKEN
+  process.env.AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN = origin
+  if (allowHttp) process.env.AGENTMEMORY_OBSIDIAN_ALLOW_HTTP = allowHttp
+  else delete process.env.AGENTMEMORY_OBSIDIAN_ALLOW_HTTP
+  return () => {
+    for (const [key, value] of [
+      ['AGENTMEMORY_OBSIDIAN_TOKEN', saved.token],
+      ['AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN', saved.tokenOrigin],
+      ['AGENTMEMORY_OBSIDIAN_ALLOW_HTTP', saved.allowHttp],
+    ]) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+const obsidianRaw = (origin, overrides = {}) => ({
+  mode: MODE_OBSIDIAN,
+  obsidian: { url: origin, folder: OBS_FOLDER, timeoutMs: 8000, access: 'read', ...overrides },
+})
+
+const obsidianFixtureFiles = () =>
+  new Map([
+    [`${OBS_FOLDER}/总览.md`, '# 总览\nfolderCheck 需要一篇目录直属笔记'],
+    [`${OBS_FOLDER}/主题/a.md`, '# A\nmcp-selftest 内容'],
+  ])
+
+test('obsidianDraftProbeNoWrite：同原点草稿只读探测成功且零写请求；异原点草稿 0 出站', async () => {
+  const saved = await startFakeObsidian({ token: OBS_TOKEN, folder: OBS_FOLDER, files: obsidianFixtureFiles() })
+  const draftTarget = await startFakeObsidian({ token: OBS_TOKEN, folder: OBS_FOLDER, files: obsidianFixtureFiles() })
+  const restore = withObsidianEnv(saved.origin)
+  try {
+    const h = makeApi(obsidianRaw(saved.origin))
+
+    // 同原点草稿：只读探测成功（独立小预算），绝不发写探针
+    const ok = await h.call(
+      fakeReq({ method: 'POST', url: '/api/agentmemory-library/test', body: { mode: MODE_OBSIDIAN, obsidian: { url: saved.origin, folder: OBS_FOLDER, timeoutMs: 8000, access: 'read' } } }),
+    )
+    assert.equal(ok.body.ok, true, JSON.stringify(ok.body))
+    assert.equal(ok.body.mode, 'obsidian')
+    assert.equal(ok.body.read, true)
+    assert.equal(ok.body.write, null, '绝不做写探针')
+    assert.equal(ok.body.versions, '5.6.0')
+    assert.equal(ok.body.folderCheck.status, 'ok')
+    assert.equal(saved.state.putCount, 0, '同原点草稿也不得发出 PUT')
+    assert.ok(saved.state.requests.every((r) => r.method === 'GET'), '草稿试连只允许 GET')
+
+    // 异原点草稿：配置解析阶段就拒绝（0 出站），草稿指向的服务必须收到 0 个请求
+    const mismatch = await h.call(
+      fakeReq({ method: 'POST', url: '/api/agentmemory-library/test', body: { mode: MODE_OBSIDIAN, obsidian: { url: draftTarget.origin, folder: OBS_FOLDER, timeoutMs: 8000, access: 'read' } } }),
+    )
+    assert.equal(mismatch.body.ok, false, JSON.stringify(mismatch.body))
+    assert.equal(mismatch.body.code, 'OBSIDIAN_ORIGIN_MISMATCH')
+    assert.equal(draftTarget.state.requests.length, 0, '草稿原点与令牌绑定原点不一致：必须 0 请求')
+  } finally {
+    restore()
+    await saved.close()
+    await draftTarget.close()
+  }
+})
+
+test('status：obsidian 模式 configView 四字段公开且无令牌；状态带 writeCapability 分层', async () => {
+  const fx = await startFakeObsidian({ token: OBS_TOKEN, folder: OBS_FOLDER, files: obsidianFixtureFiles() })
+  const restore = withObsidianEnv(fx.origin)
+  try {
+    const h = makeApi(obsidianRaw(fx.origin, { access: 'create' }))
+    const res = await h.call(fakeReq({ url: '/api/agentmemory-library/status' }))
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.body.ok, true, JSON.stringify(res.body))
+    assert.deepEqual(res.body.config.obsidian, { url: fx.origin, folder: OBS_FOLDER, timeoutMs: 8000, access: 'create' })
+    assert.equal(res.text.includes(OBS_TOKEN), false, '令牌绝不进状态响应')
+    assert.equal(res.body.status.mode, 'obsidian')
+    assert.equal(res.body.status.url, fx.origin)
+    assert.equal(res.body.status.folder, OBS_FOLDER)
+    assert.ok(res.body.status.writeCapability, '状态必须报告写能力分层（requested/scopeDeclared/verified）')
+    assert.equal(res.body.status.writeCapability.requested, 'create')
+    assert.equal(res.body.status.writeCapability.verified, false, '实际写能力未验证')
+    assert.equal(fx.state.requests.length, 0, 'probe=false 零出站')
+
+    const probed = await h.call(fakeReq({ url: '/api/agentmemory-library/status?probe=1' }))
+    assert.equal(probed.body.status.probe.ok, true, probed.text)
+    assert.equal(probed.body.status.probe.write, null, '探测也不做写探针')
+    assert.equal(fx.state.putCount, 0, '探测只读')
+  } finally {
+    restore()
+    await fx.close()
+  }
+})
+
+test('refresh：obsidian 模式不做 WebDAV 镜像刷新，返回直连说明与状态', async () => {
+  const fx = await startFakeObsidian({ token: OBS_TOKEN, folder: OBS_FOLDER, files: obsidianFixtureFiles() })
+  const restore = withObsidianEnv(fx.origin)
+  try {
+    const h = makeApi(obsidianRaw(fx.origin))
+    const res = await h.call(fakeReq({ method: 'POST', url: '/api/agentmemory-library/refresh', body: {} }))
+    assert.equal(res.body.ok, true, res.text)
+    assert.equal(res.body.mode, 'obsidian')
+    assert.match(res.body.message, /镜像/)
+    assert.equal(res.body.status.mode, 'obsidian')
+    assert.equal(fx.state.requests.length, 0, '无 probe 的 refresh 零出站（不做任何镜像操作）')
+  } finally {
+    restore()
+    await fx.close()
+  }
+})
+
+test('makeWriteBeforeSend：签名一致放行；签名变化或体检不 ok 时退役旧实例并取消写入', () => {
+  const effectiveA = resolveEffective(readConfig({ mode: 'local', root: localDir }), { env: {}, legacy: null })
+  const effectiveB = resolveEffective(
+    readConfig({ mode: 'cloud', cloud: { url: dav.url, username: 'tester', password: 'secret' } }),
+    { env: {}, legacy: null },
+  )
+  const sigA = signatureOf(effectiveA)
+  let resets = 0
+  const stubPool = { reset: () => { resets += 1 } }
+
+  const guard = makeWriteBeforeSend({
+    currentInspection: () => ({ ok: true, effective: effectiveA }),
+    pool: stubPool,
+    signature: sigA,
+  })
+  assert.doesNotThrow(() => guard({ method: 'PUT', target: 'x' }), '签名一致不得拦截写入')
+
+  const changed = makeWriteBeforeSend({
+    currentInspection: () => ({ ok: true, effective: effectiveB }),
+    pool: stubPool,
+    signature: sigA,
+  })
+  assert.throws(
+    () => changed({}),
+    (e) => e instanceof LibraryError && e.code === 'OBSIDIAN_WRITE_CANCELLED',
+    '配置变化必须取消本次写入',
+  )
+  assert.equal(resets, 1, '取消前必须先退役旧后端实例（pool.reset）')
+
+  const broken = makeWriteBeforeSend({
+    currentInspection: () => ({ ok: false, errors: [], effective: null }),
+    pool: stubPool,
+    signature: sigA,
+  })
+  assert.throws(
+    () => broken({}),
+    (e) => e instanceof LibraryError && e.code === 'OBSIDIAN_WRITE_CANCELLED',
+  )
+  assert.equal(resets, 2, '体检不 ok 同样先退役再取消')
+})
+
+test('publishUnsupportedPreservesWrite（后端层等价断言）：obsidian 无 publish 能力且写保持 fail-closed 零出站', async () => {
+  // maybePublish 的码选择在 DSH 宿主内联，无法脱离宿主直接断言；这里核对可本地
+  // 验证的等价面：后端声明 publishSupported=false 与 PUBLISH_OBSIDIAN_UNSUPPORTED
+  // 文案，且 publish 不可用不放开写 —— 写/替换仍以 LibraryError 拒绝、绝不发出 PUT。
+  // 阶段相关的稳定错误码由 obsidian-* 测试（并行线程领地）断言，这里只锁不变量。
+  const fx = await startFakeObsidian({ token: OBS_TOKEN, folder: OBS_FOLDER, files: obsidianFixtureFiles() })
+  const restore = withObsidianEnv(fx.origin)
+  try {
+    const effective = resolveEffective(readConfig(obsidianRaw(fx.origin)), {
+      env: { AGENTMEMORY_OBSIDIAN_ALLOW_HTTP: '1' },
+      legacy: null,
+    })
+    const backend = createBackend(effective, { logger: () => {} })
+    assert.equal(backend.mode, 'obsidian')
+    assert.equal(backend.publishSupported, false)
+    assert.ok(backend.publishNote.includes('PUBLISH_OBSIDIAN_UNSUPPORTED'))
+    await assert.rejects(() => backend.write(`${OBS_FOLDER}/a.md`, 'x', {}), (e) => e instanceof LibraryError)
+    await assert.rejects(
+      () => backend.replace(`${OBS_FOLDER}/a.md`, { oldString: 'a', newString: 'b' }),
+      (e) => e instanceof LibraryError,
+    )
+    // 给可能已排队的请求留一拍微任务，再核对 0 PUT（写闸必须在 socket 前拒绝）
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(fx.state.putCount, 0, 'publish 不可用绝不转化为放行写请求')
+    assert.equal(fx.state.requests.filter((r) => r.method === 'PUT').length, 0)
+  } finally {
+    restore()
+    await fx.close()
+  }
 })
