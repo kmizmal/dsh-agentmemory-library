@@ -6,7 +6,18 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { allMarkdown, listDir, loadIndex, readFile, resolveFile, search } from '../lib/search.mjs'
+import {
+  allMarkdown,
+  formatReadDocument,
+  HARD_MAX_READ_BYTES,
+  listDir,
+  loadIndex,
+  pickDocumentPath,
+  readFile,
+  resolveFile,
+  search,
+  searchDocuments,
+} from '../lib/search.mjs'
 import { writeFile } from '../lib/publish.mjs'
 import { LibraryError } from '../lib/paths.mjs'
 
@@ -224,4 +235,168 @@ test('readFile：超过硬上限的文件即使带 lines 也拒绝（防止整�
   const root = makeLibrary()
   fs.writeFileSync(path.join(root, '大文件.md'), Buffer.alloc(17 * 1024 * 1024, 0x61))
   assert.equal(codeOf(() => readFile(root, '大文件.md', { lines: '1-2' })), 'FILE_TOO_LARGE')
+})
+
+// ---------------------------------------------------------------------------
+// 纯函数抽取 parity：searchDocuments / formatReadDocument / pickDocumentPath
+// 与本地 fs 版本（search / readFile / resolveFile）必须产出完全一致的结果——
+// 远程（Obsidian）后端只拿得到纯函数，语义漂移必须在这里被挡住。
+// ---------------------------------------------------------------------------
+
+/** parity 夹具：中文、空格、同名 basename、归一化包含歧义、长文（lines 区间用）。 */
+function makeParityLibrary() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aml-parity-'))
+  fs.mkdirSync(path.join(root, '主题'), { recursive: true })
+  fs.mkdirSync(path.join(root, '经验库'), { recursive: true })
+  fs.writeFileSync(path.join(root, '00 总览.md'), doc('summary: 库首页\ndate: 2026-11-05', '# 总览\n中文检索关键词在正文'))
+  fs.writeFileSync(
+    path.join(root, '主题', '网络调试.md'),
+    doc(['summary: 网络调试总结', 'tags: [网络]'].join('\n'), '# 网络调试\n中文检索关键词 出现在这一行'),
+  )
+  fs.writeFileSync(
+    path.join(root, '主题', '网络调试笔记.md'),
+    doc('summary: 笔记', '# 网络调试笔记\n中文检索关键词在另一行'),
+  )
+  fs.writeFileSync(path.join(root, '主题', '踩坑.md'), doc('summary: 主题踩坑', '# 踩坑\n中文检索关键词 主题版'))
+  fs.writeFileSync(
+    path.join(root, '经验库', '踩坑.md'),
+    doc('summary: 经验踩坑\ntags: [linux]', '# 踩坑\n中文检索关键词 经验版'),
+  )
+  fs.writeFileSync(path.join(root, '经验库', 'Notes.md'), doc('summary: ascii notes', '# Notes\n中文检索关键词 in ascii file'))
+  const longBody = Array.from({ length: 50 }, (v, i) => `第${i + 1}行 中文检索关键词`).join('\n')
+  fs.writeFileSync(path.join(root, '经验库', '长文.md'), doc('summary: 长文', longBody))
+  return root
+}
+
+const collectDocs = (root) =>
+  allMarkdown(root).map((f) => ({
+    path: f.rel,
+    content: fs.readFileSync(f.abs, 'utf8'),
+    size: f.size,
+    mtime: f.mtime,
+  }))
+
+/** 惰性版本：逐个 yield，验证 searchDocuments 对生成器与数组一视同仁。 */
+function* lazyDocs(root) {
+  for (const f of allMarkdown(root)) {
+    yield { path: f.rel, content: fs.readFileSync(f.abs, 'utf8'), size: f.size, mtime: f.mtime }
+  }
+}
+
+/** 与 codeOf 同形，但返回整个错误对象（parity 要比对 message 里的候选列表）。 */
+const errorOf = (fn) => {
+  try {
+    fn()
+    return undefined
+  } catch (e) {
+    return e
+  }
+}
+
+test('searchDocuments parity：数组与惰性生成器都和 search 逐字节一致', () => {
+  const root = makeParityLibrary()
+  const cases = [
+    ['中文检索关键词', {}],
+    ['中文检索关键词 主题版', {}],
+    ['中文检索关键词', { tag: 'linux' }],
+    ['中文检索关键词', { tag: '不存在的标签' }],
+    ['网络调试总结', { titlesOnly: true }],
+    ['中文检索关键词', { limit: 2 }],
+    ['中文检索关键词', { limit: 0 }],
+    ['中文检索关键词', { maxMatches: 2 }],
+    ['中文检索关键词 经验版', {}],
+    ['不存在的词', {}],
+  ]
+  for (const [q, opts] of cases) {
+    const expected = JSON.stringify(search(root, q, opts))
+    assert.equal(
+      expected,
+      JSON.stringify(searchDocuments(collectDocs(root), q, opts)),
+      `数组版不一致：query=${q} opts=${JSON.stringify(opts)}`,
+    )
+    assert.equal(
+      expected,
+      JSON.stringify(searchDocuments(lazyDocs(root), q, opts)),
+      `生成器版不一致：query=${q} opts=${JSON.stringify(opts)}`,
+    )
+  }
+})
+
+test('searchDocuments：EMPTY_QUERY 与畸形文档防御性跳过', () => {
+  const root = makeParityLibrary()
+  assert.equal(codeOf(() => searchDocuments(collectDocs(root), '   ')), 'EMPTY_QUERY', '空 query 与 search 同样抛 EMPTY_QUERY')
+  assert.equal(codeOf(() => searchDocuments([], '任意词')), undefined, '空文档流不是错误，只是 0 命中')
+  const good = collectDocs(root)[0]
+  const r = searchDocuments(
+    [null, undefined, 42, { content: 'x' }, { path: 'a.md' }, { path: 'a.md', content: 123 }, good],
+    '中文检索关键词',
+  )
+  assert.equal(r.total, 1, '畸形文档逐个跳过，只留下合法的那篇')
+  assert.equal(r.hits[0].path, good.path)
+  function* mixed() {
+    yield null
+    yield { path: 'x.md' }
+    yield good
+  }
+  assert.equal(searchDocuments(mixed(), '中文检索关键词').total, 1, '生成器中途的畸形文档同样跳过')
+})
+
+test('formatReadDocument parity：整篇 / 行区间 / 越界 / 非法 lines / maxBytes', () => {
+  const root = makeParityLibrary()
+  const rel = path.join('经验库', '长文.md')
+  const abs = path.join(root, rel)
+  const st = fs.statSync(abs)
+  const mkDoc = () => ({ path: rel, content: fs.readFileSync(abs, 'utf8'), size: st.size, mtime: st.mtimeMs })
+  for (const opts of [undefined, { lines: '10' }, { lines: '10-40' }, { lines: '9999' }, { lines: '10-5' }]) {
+    assert.equal(
+      JSON.stringify(readFile(root, rel, opts)),
+      JSON.stringify(formatReadDocument(mkDoc(), opts)),
+      `结果不一致：opts=${opts === undefined ? '整篇' : JSON.stringify(opts)}`,
+    )
+  }
+  const libBadLines = errorOf(() => readFile(root, rel, { lines: 'abc' }))
+  const pureBadLines = errorOf(() => formatReadDocument(mkDoc(), { lines: 'abc' }))
+  assert.equal(libBadLines.code, 'BAD_LINES')
+  assert.equal(pureBadLines.code, 'BAD_LINES')
+  assert.equal(libBadLines.message, pureBadLines.message)
+  const libTooBig = errorOf(() => readFile(root, rel, { maxBytes: 10 }))
+  const pureTooBig = errorOf(() => formatReadDocument(mkDoc(), { maxBytes: 10 }))
+  assert.equal(libTooBig.code, 'FILE_TOO_LARGE')
+  assert.equal(pureTooBig.code, 'FILE_TOO_LARGE')
+  assert.equal(libTooBig.message, pureTooBig.message, 'maxBytes 错误消息逐字一致')
+  assert.equal(errorOf(() => formatReadDocument(mkDoc(), { maxBytes: 10, lines: '1-3' })), undefined, '带 lines 时 maxBytes 不生效')
+})
+
+test('formatReadDocument：size 超 16MiB 硬上限直接 FILE_TOO_LARGE（mock size，不真造大文件）', () => {
+  const doc = { path: '大.md', content: '小正文', size: HARD_MAX_READ_BYTES + 1, mtime: 0 }
+  const bare = errorOf(() => formatReadDocument(doc))
+  assert.equal(bare.code, 'FILE_TOO_LARGE')
+  assert.ok(bare.message.includes(String(HARD_MAX_READ_BYTES)), '消息里给出硬上限数值')
+  const withLines = errorOf(() => formatReadDocument(doc, { lines: '1-2' }))
+  assert.equal(withLines.code, 'FILE_TOO_LARGE', '带 lines 也不豁免硬上限')
+  assert.equal(withLines.message, bare.message)
+})
+
+test('pickDocumentPath parity：精确 / basename / 唯一包含 / 歧义候选一致 / 无命中', () => {
+  const root = makeParityLibrary()
+  const paths = allMarkdown(root).map((f) => f.rel)
+  const relOfResolve = (frag) => {
+    const abs = resolveFile(root, frag)
+    return abs ? path.relative(root, abs) : undefined
+  }
+  // 命中层一一对齐：精确 rel、basename（含大小写不敏感）、唯一归一化包含
+  for (const frag of ['00 总览.md', path.join('经验库', '踩坑.md'), '踩坑.md', 'notes.md', '长文', '网络调试笔记']) {
+    assert.equal(pickDocumentPath(paths, frag), relOfResolve(frag), `frag=${frag}`)
+  }
+  // 无命中：两边都 undefined
+  assert.equal(pickDocumentPath(paths, '不存在xyz'), undefined)
+  assert.equal(relOfResolve('不存在xyz'), undefined)
+  // 歧义：错误码与候选列表（含顺序）逐字一致
+  for (const frag of ['踩坑', '网络调试']) {
+    const fromLib = errorOf(() => resolveFile(root, frag))
+    const fromPure = errorOf(() => pickDocumentPath(paths, frag))
+    assert.equal(fromLib.code, 'AMBIGUOUS_PATH', `frag=${frag}`)
+    assert.equal(fromPure.code, 'AMBIGUOUS_PATH', `frag=${frag}`)
+    assert.equal(fromPure.message, fromLib.message, `frag=${frag} 的候选列表与 resolveFile 不一致`)
+  }
 })
