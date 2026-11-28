@@ -7,6 +7,8 @@ import {
   DEFAULT_CLOUD,
   MODE_CLOUD,
   MODE_LOCAL,
+  MODE_OBSIDIAN,
+  MODES,
   inspectConfig,
   readConfig,
   resolveEffective,
@@ -14,6 +16,7 @@ import {
   validateConfig,
   unwrap,
 } from '../lib/config.mjs'
+import { ALLOW_HTTP_ENV, TOKEN_ENV, TOKEN_ORIGIN_ENV } from '../lib/obsidian-config.mjs'
 import { DEFAULT_ROOT } from '../lib/paths.mjs'
 
 const holder = (value) => ({ get: () => value })
@@ -233,4 +236,180 @@ test('inspectConfig：一次给出 cfg / 校验 / 生效值 / 密码是否已存
   assert.equal(broken.ok, false)
   assert.equal(broken.effective, null)
   assert.equal(broken.errors.length, 2)
+})
+// ---------------------------------------------------------------------------
+// obsidian 模式（任务 1）：读配置、校验、生效值、签名、令牌零泄露
+// ---------------------------------------------------------------------------
+
+test('MODES：obsidian 加入模式列表，local 仍是默认', () => {
+  assert.equal(MODE_OBSIDIAN, 'obsidian')
+  assert.deepEqual(MODES, [MODE_LOCAL, MODE_CLOUD, MODE_OBSIDIAN])
+  assert.equal(readConfig({}).mode, MODE_LOCAL)
+})
+
+test('readConfig：obsidian 组字段解包与默认值', () => {
+  const cfg = readConfig({
+    mode: holder(MODE_OBSIDIAN),
+    obsidian: {
+      url: holder('https://127.0.0.1:27124/'),
+      folder: holder('AgentMemory'),
+      timeoutMs: holder(9000),
+      access: holder('create'),
+    },
+  })
+  assert.equal(cfg.obsidian.url, 'https://127.0.0.1:27124/')
+  assert.equal(cfg.obsidian.folder, 'AgentMemory')
+  assert.equal(cfg.obsidian.timeoutMs, 9000)
+  assert.equal(cfg.obsidian.access, 'create')
+
+  const defaults = readConfig({ mode: MODE_OBSIDIAN, obsidian: {} })
+  assert.equal(defaults.obsidian.url, '')
+  assert.equal(defaults.obsidian.folder, '')
+  assert.equal(defaults.obsidian.timeoutMs, 20_000)
+  assert.equal(defaults.obsidian.access, 'read')
+
+  // 整组被节点级持有器包住也能读
+  const wrapped = readConfig({
+    mode: MODE_OBSIDIAN,
+    obsidian: holder({ url: 'https://127.0.0.1:9', folder: 'F', timeoutMs: 5000, access: 'update' }),
+  })
+  assert.equal(wrapped.obsidian.url, 'https://127.0.0.1:9')
+  assert.equal(wrapped.obsidian.folder, 'F')
+  assert.equal(wrapped.obsidian.timeoutMs, 5000)
+  assert.equal(wrapped.obsidian.access, 'update')
+})
+
+test('validateConfig：obsidian 分支错误映射（REQUIRED/BAD_URL/BAD_PATH/BAD_NUMBER/BAD_ENUM/HTTP_FORBIDDEN）', () => {
+  const env = {}
+  const missing = readConfig({ mode: MODE_OBSIDIAN })
+  const r1 = validateConfig(missing, { legacy: null, env })
+  assert.equal(r1.ok, false)
+  assert.deepEqual(
+    r1.errors.map((e) => [e.field, e.code]).sort(),
+    [
+      ['obsidian.folder', 'REQUIRED'],
+      ['obsidian.url', 'REQUIRED'],
+    ],
+  )
+
+  const badUrl = readConfig({ mode: MODE_OBSIDIAN, obsidian: { url: 'https://localhost:27124', folder: 'AgentMemory' } })
+  const r2 = validateConfig(badUrl, { legacy: null, env })
+  assert.deepEqual(r2.errors.map((e) => e.code), ['BAD_URL'])
+
+  const httpUrl = readConfig({ mode: MODE_OBSIDIAN, obsidian: { url: 'http://127.0.0.1:27124', folder: 'AgentMemory' } })
+  const r3 = validateConfig(httpUrl, { legacy: null, env })
+  assert.equal(r3.errors[0].field, 'obsidian.url')
+  assert.equal(r3.errors[0].code, 'OBSIDIAN_HTTP_FORBIDDEN')
+  // 启动环境显式开启后通过
+  const withFlag = validateConfig(httpUrl, { legacy: null, env: { [ALLOW_HTTP_ENV]: '1' } })
+  assert.equal(withFlag.errors.some((e) => e.field === 'obsidian.url'), false)
+
+  const badFolder = readConfig({ mode: MODE_OBSIDIAN, obsidian: { url: 'https://127.0.0.1:27124', folder: '../逃逸' } })
+  const r4 = validateConfig(badFolder, { legacy: null, env })
+  assert.deepEqual(r4.errors.map((e) => [e.field, e.code]), [['obsidian.folder', 'BAD_PATH']])
+
+  const badNumbers = readConfig({
+    mode: MODE_OBSIDIAN,
+    obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 500, access: 'delete' },
+  })
+  const r5 = validateConfig(badNumbers, { legacy: null, env })
+  assert.deepEqual(
+    r5.errors.map((e) => [e.field, e.code]).sort(),
+    [
+      ['obsidian.access', 'BAD_ENUM'],
+      ['obsidian.timeoutMs', 'BAD_NUMBER'],
+    ],
+  )
+  // 超时上限 60000
+  const tooBig = readConfig({
+    mode: MODE_OBSIDIAN,
+    obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 60_001 },
+  })
+  assert.deepEqual(validateConfig(tooBig, { legacy: null, env }).errors.map((e) => e.code), ['BAD_NUMBER'])
+
+  const ok = readConfig({
+    mode: MODE_OBSIDIAN,
+    obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 20_000, access: 'update' },
+  })
+  assert.equal(validateConfig(ok, { legacy: null, env }).ok, true)
+})
+
+test('modeConfigChangesSignature：obsidian 四个普通字段任一变更都换签名', () => {
+  const sig = (cfg) => signatureOf(resolveEffective(cfg, { env: {}, legacy: null }))
+  const base = readConfig({
+    mode: MODE_OBSIDIAN,
+    obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 20_000, access: 'read' },
+  })
+  const one = sig(base)
+  assert.equal(one, sig(base))
+  assert.notEqual(
+    one,
+    sig(readConfig({
+      mode: MODE_OBSIDIAN,
+      obsidian: { url: 'https://127.0.0.1:27125', folder: 'AgentMemory', timeoutMs: 20_000, access: 'read' },
+    })),
+  )
+  assert.notEqual(
+    one,
+    sig(readConfig({
+      mode: MODE_OBSIDIAN,
+      obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory2', timeoutMs: 20_000, access: 'read' },
+    })),
+  )
+  assert.notEqual(
+    one,
+    sig(readConfig({
+      mode: MODE_OBSIDIAN,
+      obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 21_000, access: 'read' },
+    })),
+  )
+  assert.notEqual(
+    one,
+    sig(readConfig({
+      mode: MODE_OBSIDIAN,
+      obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 20_000, access: 'create' },
+    })),
+  )
+  // local/cloud 的既有签名关系不受影响：同配置同签名、异配置异签名
+  const localBase = readConfig({ mode: MODE_LOCAL, local: { root: '/srv/library' } })
+  assert.equal(sig(localBase), sig(readConfig({ mode: MODE_LOCAL, local: { root: '/srv/library' } })))
+  assert.notEqual(sig(localBase), sig(readConfig({ mode: MODE_LOCAL, local: { root: '/other' } })))
+  const cloudBase = readConfig({ mode: MODE_CLOUD, cloud: { url: 'https://dav/x/', username: 'u', password: 'p' } })
+  assert.equal(sig(cloudBase), sig(readConfig({ mode: MODE_CLOUD, cloud: { url: 'https://dav/x/', username: 'u', password: 'p' } })))
+  assert.notEqual(sig(cloudBase), sig(readConfig({ mode: MODE_CLOUD, cloud: { url: 'https://dav/y/', username: 'u', password: 'p' } })))
+})
+
+test('resolveEffective：obsidian 组生效值（origin/folderSegments 只在成功时给）', () => {
+  const good = resolveEffective(
+    readConfig({ mode: MODE_OBSIDIAN, obsidian: { url: 'https://127.0.0.1', folder: 'AgentMemory' } }),
+    { env: {}, legacy: null },
+  )
+  assert.equal(good.obsidian.url, 'https://127.0.0.1')
+  assert.equal(good.obsidian.origin, 'https://127.0.0.1:443')
+  assert.deepEqual(good.obsidian.folderSegments, ['AgentMemory'])
+  assert.equal(good.obsidian.timeoutMs, 20_000)
+  assert.equal(good.obsidian.access, 'read')
+
+  const bad = resolveEffective(
+    readConfig({ mode: MODE_OBSIDIAN, obsidian: { url: 'https://localhost:27124', folder: '../逃逸' } }),
+    { env: {}, legacy: null },
+  )
+  assert.equal(bad.obsidian.origin, '')
+  assert.equal(bad.obsidian.folderSegments, null)
+})
+
+test('inspectConfig：obsidian 模式有效时不泄露令牌', () => {
+  const env = {
+    [TOKEN_ENV]: 'sekrit-token-value',
+    [TOKEN_ORIGIN_ENV]: 'https://127.0.0.1:27124',
+  }
+  const inspection = inspectConfig(
+    { mode: MODE_OBSIDIAN, obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 20_000, access: 'read' } },
+    { env, legacy: null },
+  )
+  assert.equal(inspection.ok, true)
+  assert.equal(inspection.effective.mode, MODE_OBSIDIAN)
+  assert.equal(inspection.effective.obsidian.origin, 'https://127.0.0.1:27124')
+  const blob = JSON.stringify(inspection)
+  assert.ok(!blob.includes('sekrit-token-value'), 'inspectConfig 输出（cfg/effective）不得包含令牌')
 })

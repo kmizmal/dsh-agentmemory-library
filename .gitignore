@@ -28,3 +28,9 @@ test/vendor/react-runtime/node_modules/
 !.env.example
 *.pem
 *.key
+# 测试专用自签证书（仅回环 TLS 测试用，非真实凭据；无例外则新克隆跑不了 strictTls 测试）
+!test/fixtures/certs/*.pem
+!test/fixtures/certs/*.key
+
+# 本机代码索引缓存
+.codegraph/
