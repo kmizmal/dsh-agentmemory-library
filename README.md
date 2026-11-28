@@ -4,12 +4,13 @@
 装上之后，任何会话都能直接调 `library_search` / `library_read` / `library_write` 等工具，
 不必再让模型记得去 `bash` 里跑 `search.mjs`。
 
-**0.3.0 起支持双模式**：
+**0.3.0 起支持双模式**（`local` / `cloud`）；当前版本新增第三种模式 **`obsidian`（实验性，默认只读）**：
 
 | 模式 | 真源 | 读 | 写 | 适用 |
 | --- | --- | --- | --- | --- |
 | `local`（默认） | 本机目录 | 直接读磁盘 | 直接落盘（原子写） | 库就在这台机器上（现状） |
 | `cloud` | WebDAV | 读**本地镜像缓存**（按 TTL 与服务端对账） | 先 `PUT` 到 WebDAV，成功后再更新镜像 | 库在 NAS / Nextcloud / 自建 WebDAV 上 |
+| `obsidian`（实验性） | Obsidian Local REST API（本机回环） | 每次调用直连 REST，逐层列举 + 逐篇读取 | 分阶段过闸：共享库只读；独占隔离目录可创建（需实证解锁）；更新未开放 | 库就是本机 Obsidian vault 的一个非根子目录 |
 
 模式切换只改一个配置项（`mode`），下一次工具调用立刻换后端，**不需要重启**。
 
@@ -116,7 +117,7 @@ dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
 
 | 键 | 类型 | 默认 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
-| `mode` | `local` \| `cloud` | `local` | 是 | 存储模式 |
+| `mode` | `local` \| `cloud` \| `obsidian` | `local` | 是 | 存储模式 |
 | `root` | string | `''` | 否 | **兼容字段**，等价于 `local.root`（`local.root` 优先）。旧配置不用改 |
 | `publishScript` | string | 自动探测 | 否 | 收尾脚本（仅本地模式）。按 `$DSH_HOME/skills/…` → `$DSH_AGENTS_HOME/skills/…`（默认 `~/.agents/skills`）找第一个存在的 `agentmemory-library/scripts/publish.sh` |
 | `defaultLimit` | number | `10` | 否 | 检索/列表默认条数 |
@@ -168,6 +169,154 @@ dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
 
 自签名证书（内网 NAS）打开高级里的「跳过 TLS 校验」；正式证书不要开。
 
+## Obsidian 模式（实验性）
+
+在 `local` / `cloud` 之外，`mode=obsidian` 让两个入口（DSH 原生工具与 stdio MCP）直连本机
+**Obsidian Local REST API**（按上游 5.6.0 源码对接，coddingtonbear/obsidian-local-rest-api），把 vault 里一个
+**已存在的非根子目录**当作资料库。工具收发的仍是库内相对路径；检索/列表/读取复用与本地模式
+同一套纯函数语义（多词 AND、tag、`titlesOnly`、摘要、打分），两边结果不漂移。
+
+它**不迁移数据**：vault 里的笔记就是真源，没有镜像缓存；`local` 仍是默认，
+`local` / `cloud` 的行为与文档完全不变。
+
+### 安全边界（读这段再配置）
+
+- **只连字面回环**：`obsidian.url` 只接受 `https://127.0.0.1:<port>` 或 `https://[::1]:<port>`
+  （是 REST 原点，不是 Obsidian 的 `obsidian://` 协议，也不是 `/mcp/`）。拒绝 userinfo、
+  路径、query、fragment 与一切重定向；出站直连，不走代理。
+- **HTTPS 严格校验**：证书不受信时请修复证书并把 CA 装进 Node 信任链，**不要**关闭校验、
+  也不会自动降级 HTTP。明文 HTTP 仅在受信任的启动环境显式设置
+  `AGENTMEMORY_OBSIDIAN_ALLOW_HTTP=1` 时被接受（且仍限回环）。
+- **令牌只来自启动环境**：Bearer 令牌与绑定原点必须**成对**通过
+  `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN` 提供（stdio 与 DSH
+  原生一致）。令牌不进 profile、设置页、状态、日志或错误消息；每次带认证的请求（含草稿
+  试连/状态/工具调用）发送前都把规范化原点与令牌绑定原点**精确比较**，不同即拒发。
+  改 URL 不会重新绑定旧令牌；换服务 = 操作者更新受信环境并重启。
+- **设置页试连只读、同原点**：obsidian 草稿的「测试连接」只做只读探测（getStatus + 列举配置
+  目录，恰好 2 个 GET），`write` 恒为 `null`，绝无写探针；草稿原点与启动环境令牌绑定原点
+  不一致时，草稿指向的服务**收到 0 个请求**，返回 `OBSIDIAN_ORIGIN_MISMATCH`。「立即刷新」
+  对 obsidian 模式没有镜像操作，直接回当前状态。
+- **路径逐段校验**：绝对路径、盘符、反斜杠、`..`、隐藏段、Windows 保留名、尾点尾空格，
+  以及可解码为分隔符/点段的百分号转义（含双重编码）一律拒绝；中文与空格是合法段内容，
+  以原始名称逐段编码一次构造 URL。递归只消费合法直接子项，不跟随响应里的 URL，
+  不发全 vault 搜索再过滤。
+
+### 能力与预算
+
+| 工具 | obsidian 模式行为 |
+| --- | --- |
+| `library_search` / `library_list` | 从配置子目录遍历并按需读 Markdown，语义与本地一致。`limit` 只限制返回条数，**不是**扫描上限；最近修改按 note JSON 的 `stat.mtime` 排序（同时间按库内路径稳定排序） |
+| `library_read` | 精确路径优先；精确 404 落**库内**片段匹配，歧义给出库内相对路径候选（`AMBIGUOUS_PATH`）；逃逸路径（如 `../x`）不当路径错误处理，片段匹配不中按 `FILE_NOT_FOUND` 返回。保留行号、frontmatter、`lines` 与 `maxReadBytes`。返回的 `version` 是本后端签发的**不透明工具版本**（HMAC 绑定库内路径 + note JSON 内容版本；HTTP `ETag` 标识整个 JSON 表示，不可用作文件更新版本） |
+| `library_write` / `library_replace` | 默认拒绝（见下「写入三阶段门槛」）。参数面已带可选 `ifMatch`（更新闸未开放，传了也不解锁）；`library_write` 省略 `mode` 按 `create` 处理（本地/云端缺省仍为 `overwrite`） |
+| `library_publish` | 返回 `PUBLISH_OBSIDIAN_UNSUPPORTED`（索引/备份属于 vault 主机本地流程） |
+| `library_status` | 无 `probe` 恒零出站；`probe:true` 恰好 2 个只读 GET（getStatus + 列举配置目录），结果带 `versions` 与 `folderCheck`（`ok` / `undetermined` / `empty`），探测失败折叠进 `probe:{ok:false,code,message}` 返回不抛错；**不做写探针**（`write` 恒为 `null`） |
+
+每次工具调用的预算：最多 640 篇 Markdown、160 个目录、850 个请求、并发 8；单个 JSON 响应
+2 MiB、整次累计 64 MiB（均按解压后字节计）；正文另受 `maxReadBytes`。达到上限或时限即取消
+剩余扫描并明确报 `OBSIDIAN_BUDGET_EXCEEDED` —— **不返回伪完整结果**。500 篇实测（21 个目录
++ 500 篇）：521 个请求、累计约 4.2 MiB、单次调用 0.4–0.8 秒，均在 850 请求 / 64 MiB 预算内。
+
+已知的上游歧义：目录**不存在**或**存在但没有已索引后代**，5.6.0 都返回 404 —— 工具报
+「目录未找到或为空／未被索引，无法区分」（`OBSIDIAN_DIR_UNDETERMINED`），不回退整库。
+初次部署可在已确认的目录里手动放一篇 Markdown。
+
+### 写入三阶段门槛（当前默认只读）
+
+上游 5.6.0 的路径锁只覆盖插件 API 自己的写入；编辑器、同步插件、其他程序改磁盘都在锁外。
+`If-None-Match: *` / `If-Match` **不能**为共享目录提供防覆盖保证 —— 写入按阶段开放：
+**本版本未对真实 Obsidian 服务做过创建实证**，版本白名单为空，生产环境创建保持关闭
+（`OBSIDIAN_WRITE_NOT_VERIFIED`）；协议逻辑按 5.6.0 源码实现并经内存夹具测试，实际写能力
+仍待隔离真实服务的实证解锁。
+
+| 阶段 | 前提 | 行为 |
+| --- | --- | --- |
+| 1. 共享/同步库只读（**当前默认**） | 无 | 拒绝一切写工具与写请求（`OBSIDIAN_WRITE_FORBIDDEN`），零写请求出站 |
+| 2. 隔离目录创建 | 操作者在受信启动环境用 `AGENTMEMORY_OBSIDIAN_EXCLUSIVE_WRITE_SCOPE`（JSON `{"origin":…,"folder":…}`）声明独占写前提（编辑器/同步/其他插件/磁盘直改都不碰该目录；每目录一个写入进程）；**且**目标上游版本已在隔离真实服务上通过条件写实证（版本白名单，当前为空 = 未解锁） | `library_write` 省略 `mode` 按 `create`：`PUT` + `If-None-Match: *`；父目录逐级列举核验存在（不自动建目录，404 歧义 → `OBSIDIAN_DIR_UNDETERMINED`）；大小写别名 → `OBSIDIAN_CONFLICT`、索引生成物 → `INDEX_FILE_WRITE_REFUSED`；412 → `FILE_EXISTS`；已发送但结果不明 → `OBSIDIAN_WRITE_OUTCOME_UNKNOWN`，绝不重试。创建成功 = `204` + `ETag`（新内容版本；**非 204 的 2xx 一律按协议不符拒绝**，fail-closed），返回 HMAC 绑定「路径 + 上游内容版本」的工具 `version` |
+| 3. 条件更新（**本版本未开放**） | 可信人机确认通道：把同意绑定到原点、库子目录、规范笔记路径、读取版本与拟提交内容摘要，有效期、一次性消费 | 普通参数里的 `approved:true`、仅设 `access=update`、仅持有版本都**不是**授权；本版本更新一律 `OBSIDIAN_UPDATE_NOT_PERMITTED` |
+
+写路径的实际闸门顺序（任一闸拒绝即 **0 出站**，`lib/obsidian.mjs` 的 `write()`）：
+
+> 退役/配置变化（入口、队列、发送前三处复查 → `OBSIDIAN_WRITE_CANCELLED`）→ 内容校验（`BAD_CONTENT`）
+> → 索引生成物拒绝（`INDEX_FILE_WRITE_REFUSED`）→ 路径校验（`OBSIDIAN_BAD_PATH`）→ access
+> （read → `OBSIDIAN_WRITE_FORBIDDEN`）→ 独占声明（缺 → `OBSIDIAN_SCOPE_NOT_DECLARED`；不符 →
+> `OBSIDIAN_SCOPE_MISMATCH`）→ mode（缺省按 create；overwrite/append → `OBSIDIAN_UPDATE_NOT_PERMITTED`；
+> 非法值 → `BAD_MODE`）→ create 携带 ifMatch → `OBSIDIAN_UPDATE_NOT_PERMITTED` → 上游版本白名单
+> （getStatus 取 `versions.self`，不在白名单 → `OBSIDIAN_WRITE_NOT_VERIFIED`；生产白名单恒空）→
+> 逐级列举核验父目录（不自动建目录；404 歧义 → `OBSIDIAN_DIR_UNDETERMINED`；大小写别名 →
+> `OBSIDIAN_CONFLICT`）→ `PUT` + `If-None-Match: *`（412 → `FILE_EXISTS`；已发送后超时/断连 →
+> `OBSIDIAN_WRITE_OUTCOME_UNKNOWN`，绝不重试）。
+
+配置里的 `obsidian.access` 只是**请求权限上限**，不代表实际写能力；状态与设置页会如实体示
+「实际写能力未验证」。写入排队期间配置变化时旧实例作废、未发出的写请求直接取消
+（`OBSIDIAN_WRITE_CANCELLED`），绝不发向旧目标。
+
+### 配置
+
+设置页 / profile 只暴露四个普通字段：
+
+| 键 | 类型 | 默认 | 必填 | 说明 |
+| --- | --- | --- | --- | --- |
+| `obsidian.url` | string | `''` | **是** | REST 原点，字面回环 `https://127.0.0.1:<port>` / `https://[::1]:<port>` |
+| `obsidian.folder` | string | `''` | **是** | vault 内非根子目录（如 `AgentMemory`），逐段校验 |
+| `obsidian.timeoutMs` | number | `20000` | 否 | 一次工具调用的整个网络操作时限（1000–60000 毫秒） |
+| `obsidian.access` | `read` \| `create` \| `update` | `read` | 否 | 请求权限上限（≠ 实际写能力） |
+
+令牌与独占声明走启动环境（两个入口一致；stdio 示例）：
+
+```bash
+export AGENTMEMORY_MODE=obsidian
+export AGENTMEMORY_OBSIDIAN_URL='https://127.0.0.1:27124'
+export AGENTMEMORY_OBSIDIAN_FOLDER='AgentMemory'
+export AGENTMEMORY_OBSIDIAN_ACCESS=read                     # 默认
+export AGENTMEMORY_OBSIDIAN_TOKEN='<你的令牌>'               # 与下一项必须成对
+export AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN='https://127.0.0.1:27124'  # 与 URL 归一化后逐字相等
+# 可选：
+export AGENTMEMORY_OBSIDIAN_TIMEOUT_MS=20000                # 1000–60000
+export AGENTMEMORY_OBSIDIAN_ALLOW_HTTP=1                    # 仅受信环境：接受明文回环 HTTP
+# 仅阶段 2：独占写声明（JSON；origin 归一化后须与 URL 相等，folder 须等于或位于配置子目录之下）
+export AGENTMEMORY_OBSIDIAN_EXCLUSIVE_WRITE_SCOPE='{"origin":"https://127.0.0.1:27124","folder":"AgentMemory/隔离目录"}'
+```
+
+profile 示例（**令牌不进 profile**）：
+
+```yaml
+- id: agentmemory-library
+  config:
+    mode: obsidian
+    obsidian:
+      url: https://127.0.0.1:27124
+      folder: AgentMemory
+      timeoutMs: 20000
+      access: read
+```
+
+### 错误码
+
+| code | 触发 | 处理方向 |
+| --- | --- | --- |
+| `OBSIDIAN_CONFIG_INVALID` | URL/folder/超时/access 不合法 | 修配置；错误里指明字段 |
+| `OBSIDIAN_TOKEN_MISSING` | 启动环境缺令牌，或令牌/绑定原点不成对 | 在受信环境补齐后重启 |
+| `OBSIDIAN_ORIGIN_MISMATCH` | 令牌绑定原点与配置原点不一致 | 更新受信环境里的绑定与令牌，重启 |
+| `OBSIDIAN_HTTP_FORBIDDEN` | 明文 HTTP 未显式开启 | 用 HTTPS；确需回环 HTTP 才设 `ALLOW_HTTP=1` |
+| `OBSIDIAN_TLS_ERROR` | 证书校验失败 | 修复证书 / 配置 Node 信任链；不关闭校验 |
+| `OBSIDIAN_UNREACHABLE` / `OBSIDIAN_TIMEOUT` / `OBSIDIAN_NETWORK_ERROR` | 连不上 / 超时限 / 其他网络错误 | 确认 Obsidian 与插件在跑、端口、时限设置 |
+| `OBSIDIAN_AUTH_FAILED` | 401 | 令牌不对或没配 |
+| `OBSIDIAN_NOT_FOUND` | 笔记不存在 | 用 `library_list` / `library_search` 定位 |
+| `OBSIDIAN_DIR_UNDETERMINED` | 目录不存在或存在但没有已索引后代（上游 404 歧义，无法区分） | 在目录里手动放一篇 Markdown 后重试 |
+| `OBSIDIAN_TARGET_MISMATCH` | 文档目标回退（Content-Location）/ 响应实际路径与请求不符 | 用精确路径重试 |
+| `OBSIDIAN_RESPONSE_INVALID` | 协议不符（重定向、非 identity 压缩、伪造目录条目、坏 JSON、MIME 不符、写响应非 204 的 2xx） | 检查是否有代理/反代在中间 |
+| `OBSIDIAN_BUDGET_EXCEEDED` | 超出调用内预算 | 缩小范围（指定 dir）或分批 |
+| `OBSIDIAN_BAD_PATH` | 路径段校验失败（`library_list` 的逃逸路径在此拒绝；`library_read` 的逃逸经片段匹配按 `FILE_NOT_FOUND` 返回） | 用库内相对路径；不带 `\`、`..`、百分号编码 |
+| `OBSIDIAN_WRITE_FORBIDDEN` | 共享库只读阶段拒绝写 | 换 `local`/`cloud` 写，或按门槛 2 准备隔离目录 |
+| `OBSIDIAN_SCOPE_NOT_DECLARED` / `OBSIDIAN_SCOPE_MISMATCH` | 无独占写声明 / 声明与目标不符 | 检查 `AGENTMEMORY_OBSIDIAN_EXCLUSIVE_WRITE_SCOPE` |
+| `OBSIDIAN_WRITE_NOT_VERIFIED` | 上游版本未过隔离实证（生产默认状态） | 等待实证解锁，不绕过 |
+| `OBSIDIAN_UPDATE_NOT_PERMITTED` | 更新未开放（本版本） | 更新能力待可信审批通道验证 |
+| `OBSIDIAN_WRITE_CANCELLED` | 写排队期间配置变化 | 重新 `library_status` 确认后再试 |
+| `OBSIDIAN_WRITE_OUTCOME_UNKNOWN` | 请求已发送但结果不明 | 只读核对；不要盲目重发 |
+| `OBSIDIAN_CONFLICT`（409）/ `OBSIDIAN_PRECONDITION_FAILED`（412）/ `FILE_EXISTS` | 上游冲突 / 条件不满足 | 创建时 412 = 同名已存在；更新需重读 |
+| `FILE_NOT_FOUND` / `AMBIGUOUS_PATH` / `FILE_TOO_LARGE` / `BAD_LINES` | 读取面既有语义 | 与本地模式一致 |
+| `PUBLISH_OBSIDIAN_UNSUPPORTED` | obsidian 模式不支持本地 publish | 在 vault 主机用本地流程 |
+
 ## 七个工具
 
 | 工具 | 参数 | 行为 |
@@ -175,10 +324,10 @@ dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
 | `library_search` | `query`（必填）、`tag?`、`titlesOnly?`、`limit?` | 全文检索，多词 AND（按行匹配）；返回 `{ok,total,hits[]}`。云端模式读镜像，连不上时带 `stale:true + warning` |
 | `library_list` | `dir?`、`limit?` | 有 `dir` 列该目录；不传 `dir` 按 mtime 列全库最近改动 |
 | `library_read` | `path`（必填）、`lines?` | frontmatter 解析结果 + 带行号正文；`lines` 形如 `"40-90"` / `"120"` |
-| `library_write` | `path`、`content`（必填）、`mode?`、`publish?` | `overwrite`（默认）/ `create` / `append`；本地=原子写，云端=先 PUT 再更新镜像；内容相同则 `changed:false` |
-| `library_replace` | `path`、`oldString`、`newString`、`all?`、`count?`、`publish?` | **精准替换**：只改一处；默认要求唯一命中，多处报 `AMBIGUOUS_MATCH` 并列行号；`all:true` 全替换 |
+| `library_write` | `path`、`content`（必填）、`mode?`、`ifMatch?`、`publish?` | `overwrite`（默认）/ `create` / `append`；本地=原子写，云端=先 PUT 再更新镜像；内容相同则 `changed:false`。obsidian 模式缺省 `mode` 按 `create`（写按阶段过闸） |
+| `library_replace` | `path`、`oldString`、`newString`、`all?`、`count?`、`ifMatch?`、`publish?` | **精准替换**：只改一处；默认要求唯一命中，多处报 `AMBIGUOUS_MATCH` 并列行号；`all:true` 全替换。obsidian 模式一律 `OBSIDIAN_UPDATE_NOT_PERMITTED` |
 | `library_publish` | `check?`、`noVerify?` | spawn `publish.sh`，返回真实 `exitCode` 与输出尾部（**仅本地模式**；云端返回 `PUBLISH_CLOUD_UNSUPPORTED`） |
-| `library_status` | `probe?` | 当前走哪条后端、生效库根/镜像目录、文件数、上次同步、密码是否已存；`probe:true` 会真的连一次 WebDAV |
+| `library_status` | `probe?` | 当前走哪条后端、生效库根/镜像目录、文件数、上次同步、密码是否已存；`probe:true` 会真的连一次服务端（云端 PROPFIND；obsidian 只读探测，恰好 2 个 GET），`probe:false` 恒零出站 |
 
 所有失败都以 `{ok:false, code, message}` 的结构化结果返回，**从不抛给宿主**——
 模型能看到原因，一个坏调用不会打断一回合。
@@ -190,9 +339,12 @@ tool call
   └─ 读配置（volatile 持有器 → 解包；设置页的 describe() 再盖一层）
      └─ validateConfig(只看当前 mode 那一组)
         ├─ mode=local → LocalBackend：root = local.root │ root(旧) │ AGENTMEMORY_ROOT │ 旧配置 localRoot │ 默认
-        └─ mode=cloud → CloudBackend：url/username/password（不从旧配置继承）
-              ├─ 读：ensureFresh()（TTL 内不联网）→ 从镜像 search/list/read
-              └─ 写：写前补水 → PUT 远端 → 回读校验 → 写镜像 → 更新清单
+        ├─ mode=cloud → CloudBackend：url/username/password（不从旧配置继承）
+        │     ├─ 读：ensureFresh()（TTL 内不联网）→ 从镜像 search/list/read
+        │     └─ 写：写前补水 → PUT 远端 → 回读校验 → 写镜像 → 更新清单
+        └─ mode=obsidian → ObsidianBackend：url/folder/timeout/access + 启动环境令牌（成对）
+              ├─ 读：逐层列举 + 逐篇读取（调用内预算）→ 与本地同一套纯函数检索/格式化
+              └─ 写：默认拒绝（三阶段门槛；排队期间配置变化即取消）
 ```
 
 - **写前补水**：`exists` 以**远端**为准。远端有、镜像没有的文件（别的客户端刚建 / 上次下载失败），
@@ -305,9 +457,9 @@ HTTP 接口（`/api/agentmemory-library/*`）有两道闸：DSH 的信任栅栏
 ## 测试
 
 ```bash
-node --test test/*.test.mjs        # 138 项：配置 19 / WebDAV 17 / 云端镜像 21 / 接口 13 / 客户端 4 + 面板渲染 14 / 路径·检索·替换 50
+node --test test/*.test.mjs        # 全量套件（含 obsidian-http / obsidian-backend / obsidian-write 三组 obsidian 套件）
 node scripts/check.mjs             # node --check 全量（含 client.js）+ manifest 契约
-node scripts/test-dsh-host.mjs     # 真宿主锚点集成（38 次原生调用，7 个工具）
+node scripts/test-dsh-host.mjs     # 真宿主锚点集成（七个工具全量往返）
 ```
 
 - `test/helpers/fake-dav.mjs` 是内存版 WebDAV 服务（PROPFIND/GET/PUT/MKCOL/DELETE），

@@ -39,7 +39,7 @@ printf '%s\n' \
 
 三条都对了再往下配客户端。第 2 行应列出七个工具，第 3 行 `result.structuredContent.root` 应指向你的真实库根。日志走 **stderr**（`[agentmemory-mcp] ready …`），不会污染 stdout。
 
-如果第 3 行报 `LIBRARY_ROOT_MISSING`，说明兜底链没找到库根 —— 在环境变量里显式设 `AGENTMEMORY_LOCAL_ROOT`。
+第 3 行返回 `mode:"local"`；若其中 `exists:false`，说明兜底链没找到库根（`library_status` 如实上报，不报错）—— 在环境变量里显式设 `AGENTMEMORY_LOCAL_ROOT`。检索/读取等工具在根缺失时会报 `LIBRARY_ROOT_MISSING`。
 
 ---
 
@@ -51,7 +51,7 @@ printf '%s\n' \
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `AGENTMEMORY_MODE` | `local` | `local` 或 `cloud` |
+| `AGENTMEMORY_MODE` | `local` | `local` / `cloud` / `obsidian`（obsidian 变量见 §3.4） |
 | `AGENTMEMORY_LOCAL_ROOT` | 空（走兜底链） | **本地模式库根**，绝对路径。一个库根里放的是若干 `.md` 及其 frontmatter |
 | `AGENTMEMORY_ROOT` | 空 | 旧写法，与上者等价；两者都给时 `AGENTMEMORY_LOCAL_ROOT` 优先 |
 
@@ -89,7 +89,26 @@ AGENTMEMORY_LOCAL_ROOT
 | `AGENTMEMORY_DEFAULT_LIMIT` | `10` | `library_search` / `library_list` 默认条数 |
 | `AGENTMEMORY_MAX_READ_BYTES` | `524288` | 单篇读回上限（512 KB），超出报错而不是截断 |
 
-`library_publish` 只在**本地模式**可用，云端模式一定回 `PUBLISH_CLOUD_UNSUPPORTED`。
+`library_publish` 只在**本地模式**可用：云端模式回 `PUBLISH_CLOUD_UNSUPPORTED`，obsidian 模式回 `PUBLISH_OBSIDIAN_UNSUPPORTED`。
+
+### 3.4 Obsidian 模式
+
+`AGENTMEMORY_MODE=obsidian` 时直连本机 **Obsidian Local REST API** 插件（按上游 5.6.0 源码对接），
+把 vault 里一个已存在的非根子目录当资料库。该模式为实验性、默认只读，写按阶段过闸（见
+README「写入三阶段门槛」）；**本版本未对真实 Obsidian 服务做过创建实证**，生产创建保持关闭。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `AGENTMEMORY_OBSIDIAN_URL` | 空 | 必填。REST 原点，只接受字面回环 `https://127.0.0.1:<端口>` / `https://[::1]:<端口>`（不是 Obsidian 的 `obsidian://` 协议，也不是 `/mcp/`） |
+| `AGENTMEMORY_OBSIDIAN_FOLDER` | 空 | 必填。vault 内**非根**子目录（如 `AgentMemory`），逐段校验 |
+| `AGENTMEMORY_OBSIDIAN_TIMEOUT_MS` | `20000` | 1000–60000；约束**一次工具调用的整个网络操作**（不是单请求） |
+| `AGENTMEMORY_OBSIDIAN_ACCESS` | `read` | `read` / `create` / `update`；只是请求权限上限 ≠ 实际写能力 |
+| `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN` | 空 | **成对必填**，缺一或不成对启动即拒（`OBSIDIAN_TOKEN_MISSING`）。绑定原点须与 URL 归一化后逐字相等；每次认证请求发送前精确核对，不一致拒发（`OBSIDIAN_ORIGIN_MISMATCH`）。令牌不进 profile、配置文件、状态、日志或错误消息 |
+| `AGENTMEMORY_OBSIDIAN_ALLOW_HTTP` | 未设 | 设 `=1` 才接受明文回环 HTTP。**警示**：默认只接受 HTTPS 且严格校验证书、绝不降级（Obsidian 插件默认自签证书，正路是把 CA 装进 Node 信任链）；此开关仅限受信部署显式开启，且仍限回环 |
+| `AGENTMEMORY_OBSIDIAN_EXCLUSIVE_WRITE_SCOPE` | 未设 | 仅写阶段 2 需要：独占写声明，JSON `{"origin":"…","folder":"…"}`（origin 归一化后与 URL 相等、folder 等于或位于配置子目录之下）。不声明 = 共享目录一律只读（`OBSIDIAN_SCOPE_NOT_DECLARED`） |
+
+`library_status` 无 `probe` 恒零出站；`probe:true` 恰好 2 个只读 GET（getStatus + 列举配置目录），
+探测失败折叠进 `probe` 字段返回，绝无写探针。
 
 ---
 
@@ -229,11 +248,53 @@ child.kill()
 
 工具名在客户端侧**就是原名**（`library_search`），前缀是客户端按 server 名自己加的，桥这边不加。
 
+### 4.6 Obsidian 模式示例（占位符，填你自己的值）
+
+Claude Code（`~/.claude/mcp.json` 或项目内 `.mcp.json`）：
+
+```jsonc
+{
+  "mcpServers": {
+    "agentmemory-library": {
+      "command": "/usr/local/bin/node",
+      "args": ["/opt/dsh-agentmemory-library/mcp/server.mjs"],
+      "env": {
+        "AGENTMEMORY_MODE": "obsidian",
+        "AGENTMEMORY_OBSIDIAN_URL": "https://127.0.0.1:27124",
+        "AGENTMEMORY_OBSIDIAN_FOLDER": "AgentMemory",
+        "AGENTMEMORY_OBSIDIAN_TOKEN": "<你的令牌>",
+        "AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN": "https://127.0.0.1:27124"
+      }
+    }
+  }
+}
+```
+
+Codex（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.agentmemory-library]
+command = "/usr/local/bin/node"
+args = ["/opt/dsh-agentmemory-library/mcp/server.mjs"]
+
+[mcp_servers.agentmemory-library.env]
+AGENTMEMORY_MODE = "obsidian"
+AGENTMEMORY_OBSIDIAN_URL = "https://127.0.0.1:27124"
+AGENTMEMORY_OBSIDIAN_FOLDER = "AgentMemory"
+AGENTMEMORY_OBSIDIAN_TOKEN = "<你的令牌>"
+AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN = "https://127.0.0.1:27124"
+```
+
+要点：令牌从 Obsidian 设置页的 Local REST API 插件里取；`TOKEN_ORIGIN` 必须与 URL 归一化后
+**逐字相等**（成对缺一不可）。明文 HTTP 回环（`AGENTMEMORY_OBSIDIAN_ALLOW_HTTP=1`）只在受信
+部署显式开启。`AGENTMEMORY_OBSIDIAN_ACCESS`、`AGENTMEMORY_OBSIDIAN_EXCLUSIVE_WRITE_SCOPE`
+属写阶段 2 的前提，只读使用不必设置。
+
 ---
 
 ## 5. 密码不要写进仓库
 
-`AGENTMEMORY_CLOUD_PASSWORD` 是唯一的敏感项。三种避免落盘的做法：
+`AGENTMEMORY_CLOUD_PASSWORD` 与 obsidian 模式的成对令牌（`AGENTMEMORY_OBSIDIAN_TOKEN`，§3.4）是敏感项。三种避免落盘的做法：
 
 1. **客户端支持 `envFile` 就用它**，指向 `~/.config/agentmemory.env`（`chmod 600`，不进版本控制）。
 2. **用 shell 包装**：配置文件里写 `command: "sh"`、`args: ["-c", "source ~/.config/agentmemory.env && exec node /path/to/server.mjs"]`。
@@ -250,7 +311,7 @@ child.kill()
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
   | node <仓库目录>/mcp/server.mjs | head -1
 
-# ② 仓库自带自测：6 项只读 / 加 --write 是 10 项
+# ② 仓库自带自测：只读 23 项断言（含 obsidian 两个子进程往返）/ 加 --write 是 26 项
 node <仓库目录>/scripts/test-mcp.mjs
 node <仓库目录>/scripts/test-mcp.mjs --write
 
@@ -271,7 +332,10 @@ AGENTMEMORY_MODE=local AGENTMEMORY_LOCAL_ROOT=/your/root \
 |---|---|
 | 客户端里没有这七个工具 | `command` 是否绝对路径；手工喂 `initialize` 能否回包 |
 | 启动即退 | 桥的 stderr；`CONFIG_INVALID` 会带字段级 `details` |
-| `LIBRARY_ROOT_MISSING` | 显式设 `AGENTMEMORY_LOCAL_ROOT`；或跑 §3.1 的兜底链排查 |
+| `LIBRARY_ROOT_MISSING` | 显式设 `AGENTMEMORY_LOCAL_ROOT`；或跑 §3.1 的兜底链排查（`library_status` 只如实回 `exists:false`，不报错） |
+| obsidian 连不上 / 认证失败（`OBSIDIAN_UNREACHABLE` / `OBSIDIAN_AUTH_FAILED`） | Obsidian 与 Local REST API 插件是否在跑、URL/端口是否为回环原点、成对令牌是否与插件一致 |
+| `OBSIDIAN_TOKEN_MISSING` / `OBSIDIAN_ORIGIN_MISMATCH` | 令牌与绑定原点必须**成对**提供，且绑定原点与 URL 归一化后逐字相等（§3.4） |
+| obsidian 写被拒（`OBSIDIAN_WRITE_FORBIDDEN` / `OBSIDIAN_WRITE_NOT_VERIFIED`） | 写按阶段过闸（README「写入三阶段门槛」）；本版本未对真实服务做创建实证，生产创建默认关闭 |
 | 读不到内容 / 读到别处 | `library_status` 比对 `root` 与 `rootSource` |
 | 写入后 Obsidian 索引页没变 | 正常：检索不读索引。要索引跟上就调 `library_publish` |
 | 云端一直 `stale: true` | `library_status` 加 `{"probe": true}`，看 `probe.code`（`CLOUD_AUTH_FAILED` / `CLOUD_UNREACHABLE` / `CLOUD_DNS_FAILED`） |

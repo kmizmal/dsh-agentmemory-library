@@ -18,7 +18,7 @@
    DSH profile…)                     │ 复用，不复制
                                      ▼
                      lib/config.mjs  →  inspectConfig → effective
-                     lib/backend.mjs →  BackendPool → LocalBackend / CloudBackend
+                     lib/backend.mjs →  BackendPool → LocalBackend / CloudBackend / ObsidianBackend
                      lib/publish.mjs →  runPublish
 ```
 
@@ -70,7 +70,7 @@ flowchart TD
 2. **`isError:true` 时不带 `structuredContent`** —— 遵守「声明了 `outputSchema` 就必须给 `structuredContent`」的对偶：本层没声明 `outputSchema`，出错时就别给结构化内容，避免客户端按 schema 校验失败。
 3. **`library_publish` 的失败要看 `exitCode`**，不是 `ok`：退出码 2（服务异常/备份过期）不代表内容没落盘。
 
-## 4. 实测记录（2026-11-15）
+## 4. 实测记录（2026-11-15；obsidian 子进程往返为后续批次补充）
 
 | 验证 | 命令 | 结果 |
 |---|---|---|
@@ -79,7 +79,8 @@ flowchart TD
 | 通用客户端 spawn | `StdioClientTransport`（子路径 `@modelcontextprotocol/client/stdio`） | 七个工具正常列出、`library_status` 报出库根 |
 | 路径逃逸 | `../../etc/passwd` / `/etc/passwd` / `..` | 分别 `PATH_ESCAPES_LIBRARY` / `ABSOLUTE_PATH_NOT_ALLOWED` / `PATH_ESCAPES_LIBRARY` |
 | 写 + 替换 + 再读 | `library_write` → `library_replace` → `library_list` | `changed:true`；写后已清理冒烟文件 |
-| 参数对齐 | 与 `index.js` 的 `register()` 参数表逐项比对 | 七组全部一致（含必填标记） |
+| 参数对齐 | 与 `index.js` 的 `register()` 参数表逐项比对 | 七组全部一致（含必填标记与新增 `ifMatch`） |
+| obsidian 子进程往返 | `node scripts/test-mcp.mjs`（阶段二/三：进程内伪 Obsidian 服务，显式成对测试令牌，0 真实凭据） | 已验证：obsidian 会话七工具握手；probe:false 零出站；probe:true 只读 2 GET（0 PUT）；检索/列表/读取回读（读取带工具 `version`）；路径逃逸按结构化契约码包装（list → `OBSIDIAN_BAD_PATH`，read → `FILE_NOT_FOUND`）；写请求被拒（`OBSIDIAN_WRITE_FORBIDDEN` 且 0 PUT）；`library_publish` 回 `PUBLISH_OBSIDIAN_UNSUPPORTED`；缺省 `mode` 走 create 语义、闸序正确（版本未实证 → `OBSIDIAN_WRITE_NOT_VERIFIED`，`overwrite` 在 mode 闸即拦、0 新增请求） |
 
 ### 一个容易误判的细节
 
@@ -109,7 +110,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'   // �
 ## 6. 已知限制
 
 1. 只实现 `tools` 能力；`resources` / `prompts` / `tasks` / sampling / elicitation 均未实现。
-2. `library_publish` 仅本地模式（云端返回 `PUBLISH_CLOUD_UNSUPPORTED`）。
+2. `library_publish` 仅本地模式（云端返回 `PUBLISH_CLOUD_UNSUPPORTED`；obsidian 返回 `PUBLISH_OBSIDIAN_UNSUPPORTED`）。
 3. `command: node` 依赖 PATH；MCP 客户端会用裁剪环境启动子进程，**生产配置请写绝对路径**。
 4. stdout 是协议信道，任何 `console.log` 都会破坏流。
 5. 无状态：不保存会话级游标，每次 `library_list` / `library_search` 都重新扫库（与原生实现一致）。
@@ -119,3 +120,57 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'   // �
 - `apply()` 式的"永不 throw"在这里体现为 `handle()` 的 try/catch —— 每个 `tools/call` 都必须有回包。
 - `TOOLS[].inputSchema` 与 `index.js` 的参数表是**同一份契约的两个副本**；改了插件参数，两边都要改，并用上文「参数对齐」的方法复验。
 - 名字保持七个原样（不加前缀）：前缀由**客户端**按 server 名加，服务端自己再加一层就成了 `mcp__x__library_y` 之类的怪名。
+
+## 8. Obsidian 模式（实验性）
+
+stdio 与 DSH 原生工具共用同一 `ObsidianBackend`（`lib/obsidian-config.mjs` / `lib/obsidian-http.mjs` /
+`lib/obsidian.mjs`）：直连本机 **Obsidian Local REST API**（按上游 5.6.0 源码对接）配置的 vault 非根子目录。
+首个交付阶段为**只读**；创建按「独占写声明 + 上游版本实证」过闸，更新未开放 —— 门槛细节见
+README「写入三阶段门槛」。**本版本未对真实 Obsidian 服务做过创建实证**：版本白名单为空，
+生产创建保持关闭（`OBSIDIAN_WRITE_NOT_VERIFIED`），协议逻辑经内存夹具测试，实际写能力待
+隔离真实服务的实证解锁。
+
+环境变量（与插件配置一一对应；令牌类**只**来自启动环境，不进任何输出）：
+
+| 变量 | 说明 |
+|---|---|
+| `AGENTMEMORY_MODE=obsidian` | 选 obsidian 后端 |
+| `AGENTMEMORY_OBSIDIAN_URL` | REST 原点，字面回环 `https://127.0.0.1:<port>` / `https://[::1]:<port>`（不是 `/mcp/`） |
+| `AGENTMEMORY_OBSIDIAN_FOLDER` | vault 内非根子目录，如 `AgentMemory`（逐段校验） |
+| `AGENTMEMORY_OBSIDIAN_TIMEOUT_MS` | 1000–60000，默认 20000；约束**一次工具调用的整个网络操作** |
+| `AGENTMEMORY_OBSIDIAN_ACCESS` | `read`（默认）/ `create` / `update`；请求权限上限 ≠ 实际写能力 |
+| `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN` | **成对必填**；绑定原点与 URL 归一化后逐字相等，每次认证请求发送前精确核对 |
+| `AGENTMEMORY_OBSIDIAN_ALLOW_HTTP` | `=1` 才接受明文回环 HTTP（仅受信启动环境显式开启；HTTPS 严格校验、绝不降级） |
+| `AGENTMEMORY_OBSIDIAN_EXCLUSIVE_WRITE_SCOPE` | 阶段 2 的独占写声明，JSON `{"origin":…,"folder":…}`（origin 与 URL 相等、folder 等于或位于配置子目录之下） |
+
+行为要点（与原生同一契约）：无代理、拒绝重定向、`Accept-Encoding: identity`（非 identity
+响应拒绝）、流式字节预算（单响应 2 MiB / 整次 64 MiB）、调用内请求/目录/篇数上限（850/160/640、
+并发 8）；`library_status` 无 probe 恒零出站，`probe:true` 恰好 **2 个只读 GET**（getStatus +
+列举配置目录），结果带 `versions` 与 `folderCheck`（`ok` / `undetermined` / `empty`），探测失败
+折叠进 `probe:{ok:false,code,message}` 返回不抛错，**绝无写探针**（`write` 恒为 null）；上游
+目录 404 的"不存在 vs 空/未索引"歧义报 `OBSIDIAN_DIR_UNDETERMINED`；`library_publish` 返回
+`PUBLISH_OBSIDIAN_UNSUPPORTED`；默认拒绝一切写（`OBSIDIAN_WRITE_FORBIDDEN`），写排队期间配置
+变化即取消（`OBSIDIAN_WRITE_CANCELLED`）。读取面：`library_read` 的逃逸路径（`../x`）经片段
+匹配最终 `FILE_NOT_FOUND`，`library_list` 的逃逸才报 `OBSIDIAN_BAD_PATH`（别写反）；精确 404
+落**库内**片段匹配，`AMBIGUOUS_PATH` 候选为库内相对路径。
+
+写路径闸门（顺序即错误码序列，任一闸拒绝即 **0 出站**）：退役/配置变化（`OBSIDIAN_WRITE_CANCELLED`）
+→ 内容校验（`BAD_CONTENT`）→ 索引生成物拒绝（`INDEX_FILE_WRITE_REFUSED`）→ 路径校验
+（`OBSIDIAN_BAD_PATH`）→ access（read → `OBSIDIAN_WRITE_FORBIDDEN`）→ 独占声明（缺 →
+`OBSIDIAN_SCOPE_NOT_DECLARED`；不符 → `OBSIDIAN_SCOPE_MISMATCH`）→ mode（缺省按 `create`；
+overwrite/append → `OBSIDIAN_UPDATE_NOT_PERMITTED`；非法值 → `BAD_MODE`）→ create 携带
+ifMatch → `OBSIDIAN_UPDATE_NOT_PERMITTED` → 上游版本白名单（getStatus 取 `versions.self`，
+不在白名单 → `OBSIDIAN_WRITE_NOT_VERIFIED`；生产白名单恒空）→ 逐级列举核验父目录（不自动
+建目录，404 → `OBSIDIAN_DIR_UNDETERMINED`；大小写别名 → `OBSIDIAN_CONFLICT`）→ `PUT` +
+`If-None-Match: *`（412 → `FILE_EXISTS`；已发送后超时/断连 → `OBSIDIAN_WRITE_OUTCOME_UNKNOWN`，
+绝不重试）。按 5.6.0 源码：创建成功 = **204 + ETag**（新内容版本），**非 204 的 2xx 一律按
+协议不符拒绝**（fail-closed）；工具 `ifMatch` 只接受单个强 ETag（由本后端签发），创建成功
+返回 HMAC 绑定「路径 + 上游内容版本」的工具 `version`。`library_write` / `library_replace`
+已新增可选 `ifMatch` 参数（更新闸未开放，传了也不解锁）；obsidian 模式 `library_write` 省略
+`mode` 按 `create` 处理（本地/云端缺省仍为 `overwrite`，非法值在入口报 `BAD_MODE`）。
+
+自测：`node scripts/test-mcp.mjs` —— stdio 冒烟已改为**显式临时根 + 清洗 `AGENTMEMORY_*` 环境**，
+不继承真实 Obsidian/云端凭据；只读 23 项断言（`--write` 时 26 项），其中 obsidian 部分是两个
+**子进程往返**（阶段二 probe/读写/拒写/publish，阶段三缺省 `mode=create` 闸序）；obsidian 模式
+的协议细节另由 `test/obsidian-http.test.mjs` / `test/obsidian-backend.test.mjs` /
+`test/obsidian-write.test.mjs` 用内存夹具覆盖。
