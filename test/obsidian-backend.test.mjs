@@ -155,7 +155,7 @@ test('noteVersionNotRepresentationEtag：工具版本来自响应体内容版本
     const registered = backend.versionRegistry.get(first.version)
     assert.ok(registered, '工具版本已登记进实例内有界 Map')
     assert.equal(registered.path, '主题/a.md')
-    assert.match(registered.upstream, /^"[0-9a-f]{64}"$/, '登记的 upstream 是响应体内容版本（强 ETag 形态）')
+    assert.match(registered.upstream, /^"[0-9a-f]{6}"$/, '登记的 upstream 是响应体内容版本（强 ETag 形态）')
 
     fx.state.jsonNoise = true // JSON 表示每次请求都变（噪声字段递增），content 不变
     const second = await backend.read('主题/a.md')

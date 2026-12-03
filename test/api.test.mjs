@@ -14,6 +14,7 @@ import { BackendPool, createBackend } from '../lib/backend.mjs'
 import { MODE_OBSIDIAN, inspectConfig, resolveEffective, readConfig, signatureOf } from '../lib/config.mjs'
 import { makeWriteBeforeSend } from '../lib/write-guard.mjs'
 import { LibraryError } from '../lib/paths.mjs'
+import { createObsidianCredentials } from '../lib/obsidian-credentials.mjs'
 import { startFakeDav } from './helpers/fake-dav.mjs'
 import { startFakeObsidian } from './fixtures/obsidian.mjs'
 
@@ -92,6 +93,117 @@ const makeApi = (
     },
   }
 }
+
+const credentialRoute = '/api/agentmemory-library/obsidian-credentials'
+const credentialCall = async (handler, request) => {
+  const res = fakeRes()
+  await handler.handle(fakeReq(request), res)
+  return res
+}
+
+test('credential management requires the host fence and exact origin, and never echoes the key', async () => {
+  const key = 'fixture-only-dsh-credential'
+  const origin = 'https://127.0.0.1:27124'
+  let stored
+  const warnings = []
+  const store = {
+    readRecord: async () => stored,
+    describeRecord: async () => ({ writable: true }),
+    modifyRecord: async (_id, update) => { stored = update(stored) },
+    deleteRecord: async () => { stored = undefined },
+  }
+  const credentials = createObsidianCredentials({ getStore: () => store, env: {} })
+  let connection = { requestRejection: () => undefined }
+  const handler = createApiHandler({ ctx: { get: () => connection }, credentials, logger: { warn: (message) => warnings.push(message) } })
+  const call = (request) => credentialCall(handler, request)
+  const options = { method: 'POST', url: credentialRoute, body: { token: key, origin } }
+  const json = { 'content-type': 'application/json; charset=utf-8' }
+  for (const headers of [
+    { ...json, origin: 'https://127.0.0.1:3080', 'x-forwarded-proto': 'https' },
+    { ...json, origin: undefined, referer: 'http://127.0.0.1:3080/settings' },
+    { ...json, origin: 'http://127.0.0.1:3080/with-path' },
+    { 'content-type': 'application/jsonp' },
+  ]) {
+    assert.ok((await call({ ...options, headers })).statusCode >= 400)
+    assert.equal(stored, undefined)
+  }
+  connection = undefined
+  assert.equal((await call({ url: credentialRoute })).statusCode, 403)
+  assert.equal((await call({ ...options, headers: json })).statusCode, 403)
+  assert.equal(stored, undefined)
+  connection = { requestRejection: () => { throw new Error(key) } }
+  assert.equal((await call({ ...options, headers: json })).statusCode, 403)
+  assert.doesNotMatch(JSON.stringify(warnings), new RegExp(key))
+  connection = { requestRejection: () => undefined }
+  const saved = await call({ ...options, headers: json })
+  assert.equal(saved.statusCode, 200)
+  assert.equal(saved.headers['cache-control'], 'no-store')
+  assert.equal(saved.body.source, 'settings')
+  assert.equal(saved.body.origin, origin)
+  assert.equal(stored.payload.token, key)
+  assert.doesNotMatch(saved.text, new RegExp(key))
+  const viewed = await call({ url: credentialRoute, headers: { origin: undefined, referer: 'http://127.0.0.1:3080/settings' } })
+  assert.equal(viewed.body.settings, 'stored')
+  assert.doesNotMatch(viewed.text, new RegExp(key))
+  const clear = { method: 'POST', url: `${credentialRoute}/clear`, headers: json }
+  assert.equal((await call({ ...clear, body: { confirm: 'true' } })).statusCode, 400)
+  assert.equal(stored.payload.token, key)
+  const cleared = await call({ ...clear, body: { confirm: true } })
+  assert.equal(cleared.body.settings, 'missing')
+  assert.equal(stored, undefined)
+})
+
+test('credential changes are offline; status and draft probe use the saved pair without accepting a draft key', async (t) => {
+  const token = 'fixture-fresh-key'
+  const fx = await startFakeObsidian({ token, files: new Map([['AgentMemory/a.md', '# test']]) })
+  t.after(() => fx.close())
+  const env = { AGENTMEMORY_OBSIDIAN_ALLOW_HTTP: '1' }
+  const config = { mode: 'obsidian', obsidian: { url: fx.origin, folder: 'AgentMemory', access: 'read' } }
+  let stored
+  const credentials = createObsidianCredentials({ env, getStore: () => ({
+    readRecord: async () => stored,
+    describeRecord: async () => ({ writable: true }),
+    modifyRecord: async (_id, update) => { stored = update(stored) },
+    deleteRecord: async () => { stored = undefined },
+  }) })
+  const handler = createApiHandler({
+    ctx: { get: () => ({ requestRejection: () => undefined }) },
+    env, credentials, pool: new BackendPool(), readLegacy: () => null,
+    currentInspection: () => inspectionOf(config, { env }),
+  })
+  const call = (route, body) => credentialCall(handler, {
+    method: body ? 'POST' : 'GET', url: `/api/agentmemory-library/${route}`,
+    headers: { 'content-type': 'application/json' }, body,
+  })
+  assert.equal((await call('obsidian-credentials', { token: 'fixture-expired-key', origin: fx.origin })).body.ok, true)
+  assert.equal((await call('status')).body.ok, true)
+  assert.equal(fx.state.requests.length, 0)
+  assert.equal((await call('test', { obsidian: { token, tokenOrigin: fx.origin } })).body.code, 'OBSIDIAN_AUTH_FAILED')
+  const before = fx.state.requests.length
+  assert.equal((await call('obsidian-credentials', { token, origin: fx.origin })).body.ok, true)
+  assert.equal((await call('test', { obsidian: { url: 'http://127.0.0.1:9' } })).body.code, 'OBSIDIAN_ORIGIN_MISMATCH')
+  assert.equal((await call('refresh', { probe: false })).body.ok, true)
+  assert.equal(fx.state.requests.length, before)
+  const probe = await call('test', {})
+  assert.equal(probe.body.ok, true)
+  assert.equal(probe.body.write, null)
+  assert.doesNotMatch(probe.text, new RegExp(token))
+  assert.ok(fx.state.requests.every((request) => request.method === 'GET'))
+})
+
+test('async write guard cancels a rotated selection after consulting fresh configuration', async () => {
+  let current = 'old'
+  let resets = 0
+  const guard = makeWriteBeforeSend({
+    currentInspection: ({ fresh }) => ({ ok: fresh, effective: {} }),
+    resolveSignature: async () => current,
+    signature: 'old', pool: { reset: () => { resets++ } },
+  })
+  await guard()
+  current = 'new'
+  await assert.rejects(async () => guard(), { code: 'OBSIDIAN_WRITE_CANCELLED' })
+  assert.equal(resets, 1)
+})
 
 const localDir = join(work, 'library')
 import { mkdirSync } from 'node:fs'

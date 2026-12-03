@@ -31,9 +31,9 @@ import {
   readConfig,
   readLegacyFile,
   resolveEffective,
-  signatureOf,
 } from './lib/config.mjs'
-import { BackendPool } from './lib/backend.mjs'
+import { BackendPool, resolveBackendSelection } from './lib/backend.mjs'
+import { createObsidianCredentials } from './lib/obsidian-credentials.mjs'
 import { makeWriteBeforeSend } from './lib/write-guard.mjs'
 import { createApiHandler } from './lib/api.mjs'
 
@@ -214,6 +214,8 @@ export function apply(ctx, config = {}) {
   const logger = ctx.logger?.('agentmemory-library')
   const snapshot = config && typeof config === 'object' ? config : {}
   const pool = new BackendPool({ logger: (msg) => logger?.warn?.(msg) })
+  const credentials = createObsidianCredentials({ getStore: () => ctx.get?.('credentials') })
+  const select = (effective) => resolveBackendSelection(effective, { credentials })
 
   /**
    * 读当前配置。
@@ -257,7 +259,7 @@ export function apply(ctx, config = {}) {
    * obsidian 的 ready 是异步契约，必须真正被等待 —— 不能让 stdio/宿主拿到一个
    * 还没完成初始化的后端。
    */
-  const backendFor = (inspection) => {
+  const backendFor = async (inspection) => {
     if (!inspection.ok) {
       const detail = inspection.errors.map((e) => `${e.label}：${e.message}`).join('；')
       const error = new LibraryError('CONFIG_INVALID', `配置不完整或不合法 —— ${detail}`)
@@ -265,8 +267,9 @@ export function apply(ctx, config = {}) {
       throw error
     }
     const effective = inspection.effective ?? resolveEffective(inspection.cfg, { legacy: readLegacyFile() })
-    const backend = pool.get(effective, signatureOf(effective))
-    return { effective, backend, inspection }
+    const selection = await select(effective)
+    const backend = pool.get(effective, selection.signature, selection)
+    return { backend, inspection, signature: selection.signature }
   }
 
   /** 配置变了就换后端；后端自己负责"根不存在/连不上"的可读报错。 */
@@ -307,7 +310,7 @@ export function apply(ctx, config = {}) {
     isConcurrencySafe: () => true,
     async execute(args) {
       try {
-        const { backend, inspection } = currentBackend()
+        const { backend, inspection } = await currentBackend()
         await backend.ensureReady()
         const limit = args.limit ?? inspection.cfg.defaultLimit
         const r = await backend.search(args.query, {
@@ -338,7 +341,7 @@ export function apply(ctx, config = {}) {
     isConcurrencySafe: () => true,
     async execute(args) {
       try {
-        const { backend } = currentBackend()
+        const { backend } = await currentBackend()
         await backend.ensureReady()
         const r = await backend.list(args.dir ?? '', { limit: args.limit ?? 50 })
         return jsonText({
@@ -368,7 +371,7 @@ export function apply(ctx, config = {}) {
     isConcurrencySafe: () => true,
     async execute(args) {
       try {
-        const { backend, inspection } = currentBackend()
+        const { backend, inspection } = await currentBackend()
         await backend.ensureReady()
         const r = await backend.read(args.path, { lines: args.lines, maxBytes: inspection.cfg.maxReadBytes })
         return jsonText({ ok: true, ...where(backend), ...r })
@@ -439,7 +442,7 @@ export function apply(ctx, config = {}) {
     output: textOutput,
     async execute(args) {
       try {
-        const { backend, inspection, effective } = currentBackend()
+        const { backend, inspection, signature } = await currentBackend()
         await backend.ensureReady()
         // obsidian 后端有自己的 mode 语义（缺省按 create；overwrite/append 属更新闸拒绝；
         // 非法值由后端报 BAD_MODE）——原样透传，入口不做枚举校验；local/cloud 保持
@@ -449,7 +452,7 @@ export function apply(ctx, config = {}) {
           throw new LibraryError('BAD_MODE', `mode 只能是 overwrite / create / append，收到 ${mode}`)
         }
         // 发送前守卫：写排队期间配置变了就退役旧实例并取消本次写入（旧请求不得发往旧目标）
-        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature: signatureOf(effective) })
+        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature, resolveSignature: async (effective) => (await select(effective)).signature })
         const r = await backend.write(args.path, args.content, { mode, ifMatch: args.ifMatch, beforeSend })
         const published = await maybePublish(Boolean(args.publish), backend, inspection)
         return jsonText({
@@ -485,10 +488,10 @@ export function apply(ctx, config = {}) {
     output: textOutput,
     async execute(args) {
       try {
-        const { backend, inspection, effective } = currentBackend()
+        const { backend, inspection, signature } = await currentBackend()
         await backend.ensureReady()
         // 发送前守卫：同 library_write（排队期间配置变化 → 退役旧实例并取消）
-        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature: signatureOf(effective) })
+        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature, resolveSignature: async (effective) => (await select(effective)).signature })
         const r = await backend.replace(args.path, {
           oldString: args.oldString,
           newString: args.newString,
@@ -525,7 +528,7 @@ export function apply(ctx, config = {}) {
     output: textOutput,
     async execute(args) {
       try {
-        const { backend, inspection } = currentBackend()
+        const { backend, inspection } = await currentBackend()
         await backend.ensureReady()
         if (!backend.publishSupported) {
           // 按 backend.mode 区分错误码：obsidian 不落 cloud 分支
@@ -577,7 +580,7 @@ export function apply(ctx, config = {}) {
             retries: inspection.cfg.cloud.retries,
             insecureTls: inspection.cfg.cloud.insecureTls,
           },
-          // 四个公开字段；令牌/绑定原点只来自启动环境，绝不出现
+          // 四个公开字段；独立凭据记录及签名不进入工具输出
           obsidian: {
             url: inspection.cfg.obsidian.url,
             folder: inspection.cfg.obsidian.folder,
@@ -592,7 +595,7 @@ export function apply(ctx, config = {}) {
         }
         // 例外规则：不经显式 ensureReady —— status 内部自带零出站校验，
         // probe=false 时绝不发请求（obsidian 的异步 ready 由 status 自己 await）。
-        const { backend } = backendFor(inspection)
+        const { backend } = await backendFor(inspection)
         const status = await backend.status({ probe: Boolean(args.probe) })
         return jsonText({ ok: true, ...status, config: configView })
       } catch (e) {
@@ -607,6 +610,7 @@ export function apply(ctx, config = {}) {
       ctx,
       currentInspection,
       pool,
+      credentials,
       logger,
     })
     if (typeof ctx.inject === 'function') {

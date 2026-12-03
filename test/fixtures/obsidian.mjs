@@ -8,7 +8,7 @@
  *   已排序；目录不存在**或**没有已索引后代 → 一律 404（上游无法区分）。
  * - GET `/vault/<path>`（无尾斜杠）→ Accept 为 `application/vnd.olrapi.note+json`
  *   时返回 note JSON（content/path/stat/version），version 是**响应体内容版本**
- *   （`"<sha256>"` 强 ETag 形态）；否则返回原始文本。
+ *   （SHA-256 前六位的裸十六进制 token）；否则返回原始文本。
  * - **文档目标回退**：请求路径不存在且某祖先存在为笔记 → 默认开启
  *   （`state.fallbackEnabled`），设 `Content-Location` 并返回祖先的 note JSON。
  * - PUT `/vault/<path>` → 成功 204 + `ETag`（新内容版本）；`If-None-Match: *` 且
@@ -34,8 +34,9 @@ const loadTlsAssets = () => ({
   key: readFileSync(join(CERT_DIR, 'obsidian-test-key.pem')),
 })
 
-/** 内容版本 = `"<sha256 hex>"`（强 ETag 形态；HTTP ETag 在 5.6.0 里是 JSON 表示的版本）。 */
-const etagOf = (content) => `"${createHash('sha256').update(String(content), 'utf8').digest('hex')}"`
+/** 5.6.0 固定的 markdown-patch 2.1.0：版本是 SHA-256 前 6 个十六进制字符。 */
+const versionOf = (content) => createHash('sha256').update(String(content), 'utf8').digest('hex').slice(0, 6)
+const etagOf = (content) => `"${versionOf(content)}"`
 
 /** 逐段解码 pathname；坏转义 → null（上游会按原样处理，这里直接 400）。 */
 const decodeSegments = (rawRel) => {
@@ -157,7 +158,7 @@ export async function startFakeObsidian({
             : 1_700_000_500_000,
         size: Buffer.byteLength(String(content), 'utf8'),
       },
-      version: etagOf(content),
+      version: versionOf(content),
       tags: [],
       frontmatter: {},
       links: [],
@@ -178,6 +179,8 @@ export async function startFakeObsidian({
         return { ...payload, versions: undefined }
       case 'missingSelf':
         return { ...payload, versions: {} }
+      case 'wrongManifest':
+        return { ...payload, manifest: { id: 'other-service' } }
       case 'unauthenticated':
         return { ...payload, authenticated: false }
       case 'notOk':
@@ -192,6 +195,10 @@ export async function startFakeObsidian({
     switch (state.badJsonMode) {
       case 'noteNoPath':
         return { ...payload, path: undefined }
+      case 'noteEncodedPath':
+        return { ...payload, path: payload.path.split('/').map(encodeURIComponent).join('/') }
+      case 'noteWrongVersion':
+        return { ...payload, version: '000000' }
       case 'noteNoContent':
         return { ...payload, content: 42 }
       case 'noteNoStat':
@@ -250,7 +257,8 @@ export async function startFakeObsidian({
           corruptStatusPayload({
             status: 'OK',
             authenticated: true,
-            service: 'obsidian-local-rest-api',
+            service: 'Obsidian Local REST API',
+            manifest: { id: 'obsidian-local-rest-api' },
             versions: { self: '5.6.0', obsidian: '1.15.1' },
           }),
         ),

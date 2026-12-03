@@ -11,8 +11,8 @@
  * 这一页要做的事（对应需求里的设置页部分）：
  *   · 模式切换控件：本地模式 / 云端模式（WebDAV）/ Obsidian（Local REST API）
  *   · 选本地 → 只显示「库根目录」；选云端 → 显示 WebDAV 地址 / 账号 / 密码（+ 高级项）；
- *     选 Obsidian → 只显示四个公开字段（url / folder / timeoutMs / access）。
- *     令牌只来自启动环境 AGENTMEMORY_OBSIDIAN_TOKEN，本页永远没有令牌输入项。
+ *     选 Obsidian → 显示四个公开字段（url / folder / timeoutMs / access）和独立凭据区。
+ *     API Key 不经过 configForms；启动环境凭据优先。
  *   · 必填校验（前端校验 + 宿主侧二次校验，错误定位到具体字段）
  *   · 保存成功/失败提示（toast）+「测试连接」按钮（保存前就能试）
  *   · 状态卡：当前生效库根/镜像、文件数、上次同步、密码是否已保存；Obsidian 模式
@@ -208,6 +208,132 @@
         { key: 'obsidianAccess' }, // 下拉三选一 read|create|update
       ]
 
+      // ── Obsidian 凭据：独立于 configForms、普通草稿与试连 ────────────────────
+      function credentialRequest(path, data) {
+        var options = {
+          method: data ? 'POST' : 'GET',
+          mode: 'same-origin',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          redirect: 'error',
+          referrerPolicy: 'same-origin',
+          headers: { accept: 'application/json' },
+        }
+        if (data) {
+          options.headers['content-type'] = 'application/json'
+          options.body = JSON.stringify(data)
+        }
+        return fetch(API + '/obsidian-credentials' + path, options).then(function (res) { return res.json() })
+      }
+
+      function ObsidianCredentials(props) {
+        var metadataState = React.useState(null)
+        var metadata = metadataState[0]
+        var setMetadata = metadataState[1]
+        var feedbackState = React.useState(null)
+        var feedback = feedbackState[0]
+        var setFeedback = feedbackState[1]
+        var busyState = React.useState(true)
+        var busy = busyState[0]
+        var setBusy = busyState[1]
+        var keyInput = React.useRef(null)
+        var originInput = React.useRef(null)
+        var active = React.useRef(false)
+        var pending = React.useRef(false)
+
+        function request(action) {
+          if (pending.current) return
+          var save = action === 'save'
+          var clear = action === 'clear'
+          var mutate = save || clear
+          if (mutate && (!metadata || metadata.writable !== true)) return
+          var data = null
+          if (save) {
+            data = { token: keyInput.current.value, origin: trimmed(originInput.current.value) }
+            if (!data.token || !data.origin) {
+              setFeedback({ kind: 'bad', text: '请同时输入 API Key 和绑定原点' })
+              return
+            }
+          }
+          if (clear) {
+            if (!window.confirm('移除本插件保存的页面凭据？不会修改环境变量或 vault 内的笔记。')) return
+            data = { confirm: true }
+          }
+          pending.current = true
+          setBusy(true)
+          setFeedback(null)
+          credentialRequest(clear ? '/clear' : '', data)
+            .then(function (result) {
+              if (!active.current) return
+              if (!result || result.ok !== true) {
+                var code = result && result.code
+                setFeedback({ kind: 'bad', text: code === 'OBSIDIAN_CREDENTIAL_INVALID'
+                  ? '请核对完整 API Key（不加 Bearer 前缀、不含空格）和回环绑定原点'
+                  : code === 'OBSIDIAN_HTTP_FORBIDDEN'
+                    ? '默认只允许 HTTPS；HTTP 需要在启动环境显式开启'
+                    : mutate ? '未能确认凭据操作成功；请重新读取凭据状态' : '无法读取 DSH 凭据状态；请确认从 DSH 本机设置页打开' })
+                return
+              }
+              setMetadata(result)
+              if (mutate) {
+                keyInput.current.value = ''
+                if (clear) originInput.current.value = ''
+                setFeedback({ kind: 'ok', text: clear ? '页面凭据已移除' : '页面凭据已保存；如需验证，请单独点击「测试连接」' })
+                props.onChange()
+              }
+            })
+            .catch(function () {
+              if (active.current) setFeedback({ kind: 'bad', text: '无法确认凭据操作结果；请重新读取凭据状态' })
+            })
+            .finally(function () {
+              pending.current = false
+              if (active.current) setBusy(false)
+            })
+        }
+
+        React.useEffect(function () {
+          active.current = true
+          request('view')
+          return function () { active.current = false }
+        }, [])
+
+        var writable = Boolean(metadata && metadata.writable === true)
+        var stored = metadata && metadata.settings === 'stored'
+        var invalid = metadata && metadata.settings === 'invalid'
+        var source = metadata && (metadata.source === 'environment' ? '启动环境变量' : metadata.source === 'settings' ? '配置页' : '未配置')
+        var note = function (kind, text) {
+          return h('div', { 'data-aml-note': kind, role: kind === 'warn' || kind === 'bad' ? 'alert' : 'status' }, text)
+        }
+        return h('div', { 'data-aml-card': '', 'data-aml-obsidian-credentials': '' },
+          h('h4', { style: { margin: 0 } }, 'Obsidian Local REST API 凭据'),
+          h('p', { className: 'desc' }, '凭据单独保存，不写入普通设置，也不会自动试连。更换 Key 或绑定原点时需重新提交完整组合。'),
+          metadata ? h('div', null,
+            h('div', null, '当前来源：' + source + (metadata.origin ? ' · 生效绑定原点：' + metadata.origin : '')),
+            h('div', null, '页面凭据：' + (stored ? '已保存 · ' + metadata.savedOrigin : invalid ? '无效，需重新保存或移除' : metadata.settings === 'missing' ? '未保存' : '不可读取')),
+          ) : null,
+          metadata && metadata.environment === 'valid' && stored
+            ? note('warn', '环境变量正在覆盖配置页保存的凭据；修改页面凭据不会立即生效') : null,
+          metadata && metadata.environment === 'invalid'
+            ? note('warn', '启动环境中的凭据不完整或无效；请成对修正或移除环境变量并重启，当前不会回退到配置页凭据。') : null,
+          metadata && !writable ? note('info', 'DSH 凭据存储不可用或不可写；仍可使用启动环境变量。') : null,
+          h('div', { 'data-aml-field': '' },
+            h('label', { htmlFor: 'aml-obsidian-api-key' }, 'API Key（不含 Bearer 前缀）'),
+            h('input', { id: 'aml-obsidian-api-key', type: 'password', autoComplete: 'new-password', spellCheck: false, maxLength: 4096, disabled: busy || !writable, ref: keyInput }),
+          ),
+          h('div', { 'data-aml-field': '' },
+            h('label', { htmlFor: 'aml-obsidian-bound-origin' }, '绑定原点（应与 REST 原点一致）'),
+            h('input', { id: 'aml-obsidian-bound-origin', type: 'text', autoComplete: 'off', spellCheck: false, placeholder: 'https://127.0.0.1:27124', disabled: busy || !writable, ref: originInput }),
+          ),
+          h('div', { 'data-aml-row': '' },
+            h('button', { type: 'button', 'data-aml-btn': '', disabled: busy || !writable, onClick: function () { request('save') } }, stored ? '轮换凭据' : '保存凭据'),
+            h('button', { type: 'button', 'data-aml-btn': '', disabled: busy || !writable || !(stored || invalid), onClick: function () { request('clear') } }, '移除页面凭据'),
+            h('button', { type: 'button', 'data-aml-btn': '', disabled: busy, onClick: function () { request('view') } }, '重新读取凭据状态'),
+          ),
+          busy ? note('info', '正在处理凭据…') : null,
+          feedback ? note(feedback.kind, feedback.text) : null,
+        )
+      }
+
       // ── 面板 ───────────────────────────────────────────────────────────────
       function Panel() {
         var ctx = Panel.ctx
@@ -368,7 +494,7 @@
             var retries = intOr(current('retries'), -1)
             if (retries < 0 || retries > 5) found.retries = '重试次数需在 0–5 之间'
           } else if (mode === 'obsidian') {
-            // Obsidian：只校验四个公开字段（令牌来自启动环境，本页没有令牌输入项）。
+            // 普通 Obsidian 设置只校验四个公开字段；凭据走单独的操作。
             // 各模式的校验互不触发：local / cloud 的规则只在对应模式检查。
             var obsUrl = trimmed(current('obsidianUrl'))
             if (!obsUrl) found.obsidianUrl = 'Obsidian 模式必须填写 REST 原点'
@@ -700,7 +826,7 @@
                   required: true,
                   value: current('obsidianUrl'),
                   placeholder: 'https://127.0.0.1:27124',
-                  hint: 'Obsidian Local REST API 的 REST 原点（不是 /mcp/）。令牌经启动环境 AGENTMEMORY_OBSIDIAN_TOKEN 提供，本页不输入令牌。',
+                  hint: 'Obsidian Local REST API 的 REST 原点（不是 /mcp/）。更改这里不会重绑已保存的 API Key。',
                   error: errors.obsidianUrl,
                   onChange: function (v) { edit('obsidianUrl', v) },
                 }),
@@ -743,10 +869,11 @@
                 h(
                   'p',
                   { className: 'desc' },
-                  'Obsidian 模式只访问配置的 vault 子目录：不跑本地 publish、不做镜像刷新。实际写能力另行验证，令牌不进入本页。',
+                  'Obsidian 模式只访问配置的 vault 子目录：不跑本地 publish、不做镜像刷新。保存凭据不会开放写权限。',
                 ),
               ),
             )
+            children.push(h(ObsidianCredentials, { key: 'obsidian-credentials', onChange: refreshStatus }))
           } else {
             children.push(
               h(

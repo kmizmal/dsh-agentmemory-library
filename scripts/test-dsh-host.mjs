@@ -8,7 +8,7 @@
  * 兜底到宿主 node_modules，这里用 registerHooks 复刻同一条解析路径。
  *
  * 不碰真库：os.tmpdir() 下建一个临时库根，用插件配置 root 指过去；并且启动时
- * 清洗掉继承的全部 AGENTMEMORY_* 环境变量 —— 三次加载的配置都显式传入，绝不让
+ * 清洗掉继承的全部 AGENTMEMORY_* 环境变量 —— 各次加载的配置都显式传入，绝不让
  * 真实库根 / 云端 / Obsidian 凭据影响测试（尤其「库根不存在」用例会被
  * AGENTMEMORY_ROOT 兜底劫持成真库）。
  */
@@ -18,6 +18,8 @@ import path from 'node:path'
 import { createRequire, registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import os from 'node:os'
+import { ALLOW_HTTP_ENV, TOKEN_ENV, TOKEN_ORIGIN_ENV } from '../lib/obsidian-config.mjs'
+import { startFakeObsidian } from '../test/fixtures/obsidian.mjs'
 
 // 封闭化：清掉继承的全部 AGENTMEMORY_*（真实库根、云端账号密码、Obsidian 令牌
 // 都不许进被测进程）。插件配置由本脚本显式构造，不依赖任何环境变量。
@@ -368,6 +370,63 @@ try {
   assert.equal(r.value.code, 'LIBRARY_ROOT_MISSING')
   await fiber.dispose()
 
+  // ── Obsidian 宿主往返：仅访问一次性夹具，不继承真实令牌或 vault ──
+  const folder = 'AgentMemory'
+  const notePath = '主题/测试 笔记.md'
+  const marker = 'obsidian-host-selftest'
+  const token = 'agentmemory-host-fixture-token'
+  const obsidian = await startFakeObsidian({
+    folder,
+    token,
+    files: new Map([
+      [`${folder}/${notePath}`, `# Test\n\n${marker}`],
+      ['Other/旁支.md', marker],
+    ]),
+  })
+  try {
+    process.env[ALLOW_HTTP_ENV] = '1'
+    process.env[TOKEN_ENV] = token
+    process.env[TOKEN_ORIGIN_ENV] = obsidian.origin
+    fiber = ctx.plugin(mod, {
+      mode: 'obsidian', guidance: false,
+      obsidian: { url: obsidian.origin, folder, access: 'read' },
+    })
+    await fiber.await()
+    assert.deepEqual(ctx.tools.schemas().map((schema) => schema.name).sort(), names)
+    for (const schema of ctx.tools.schemas()) tools.assertSupportedJsonSchema(schema.parameters)
+
+    const state = await expectOk('library_status', {})
+    assert.equal(state.mode, 'obsidian')
+    assert.equal(state.folder, folder)
+    assert.equal(obsidian.state.requests.length, 0)
+    const probed = await expectOk('library_status', { probe: true })
+    assert.equal(probed.probe.ok, true)
+    assert.equal(probed.probe.write, null)
+    assert.equal(obsidian.state.requests.length, 2)
+
+    const search = await expectOk('library_search', { query: marker })
+    assert.deepEqual(search.hits.map((hit) => hit.path), [notePath])
+    const listed = await expectOk('library_list', { dir: '主题' })
+    assert.deepEqual(listed.entries.map((entry) => entry.path), [notePath])
+    const note = await expectOk('library_read', { path: notePath })
+    assert.ok(note.content.includes(marker))
+    assert.match(note.version, /^[\w-]{43}$/)
+    const beforeFailures = obsidian.state.requests.length
+    await expectFail('library_list', { dir: '../Other' }, 'OBSIDIAN_BAD_PATH')
+    await expectFail('library_write', { path: notePath, content: '# No' }, 'OBSIDIAN_WRITE_FORBIDDEN')
+    await expectFail('library_replace', { path: notePath, oldString: marker, newString: 'No', ifMatch: note.version }, 'OBSIDIAN_UPDATE_NOT_PERMITTED')
+    await expectFail('library_publish', {}, 'PUBLISH_OBSIDIAN_UNSUPPORTED')
+    assert.equal(obsidian.state.requests.length, beforeFailures)
+    assert.ok(obsidian.state.requests.every(({ method, url }) => method === 'GET' && (url === '/' || url.startsWith(`/vault/${folder}/`))))
+    await fiber.dispose()
+    assert.equal(ctx.tools.schemas().length, 0)
+  } finally {
+    delete process.env[ALLOW_HTTP_ENV]
+    delete process.env[TOKEN_ENV]
+    delete process.env[TOKEN_ORIGIN_ENV]
+    await obsidian.close()
+  }
+
   console.log(
     JSON.stringify({
       status: 'passed',
@@ -375,7 +434,7 @@ try {
       tools: names,
       nativeCalls: calls,
       checks:
-        'manifest/bundle 门禁、7 工具注册、参数 schema、执行、结构化失败、路径越界 6 类、符号链接、写入闭环、精准替换（唯一/多义/全替换/找不到/生成物/越界/符号链接）、library_status、云端缺配置降级、publish 退出码、prompt section、guard 拒绝、dispose 反注册、库缺失降级',
+        'manifest/bundle 门禁、7 工具注册、参数 schema、执行、结构化失败、路径越界 6 类、符号链接、写入闭环、精准替换（唯一/多义/全替换/找不到/生成物/越界/符号链接）、library_status、云端缺配置降级、publish 退出码、prompt section、guard 拒绝、dispose 反注册、库缺失降级、Obsidian 只读往返与拒写',
     }),
   )
 } finally {

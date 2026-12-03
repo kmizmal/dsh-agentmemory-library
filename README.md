@@ -187,11 +187,21 @@ dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
 - **HTTPS 严格校验**：证书不受信时请修复证书并把 CA 装进 Node 信任链，**不要**关闭校验、
   也不会自动降级 HTTP。明文 HTTP 仅在受信任的启动环境显式设置
   `AGENTMEMORY_OBSIDIAN_ALLOW_HTTP=1` 时被接受（且仍限回环）。
-- **令牌只来自启动环境**：Bearer 令牌与绑定原点必须**成对**通过
-  `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN` 提供（stdio 与 DSH
-  原生一致）。令牌不进 profile、设置页、状态、日志或错误消息；每次带认证的请求（含草稿
-  试连/状态/工具调用）发送前都把规范化原点与令牌绑定原点**精确比较**，不同即拒发。
-  改 URL 不会重新绑定旧令牌；换服务 = 操作者更新受信环境并重启。
+- **令牌与绑定原点必须成对**：Bearer 令牌（API Key，不带 `Bearer` 前缀）与绑定原点是一个
+  不可拆分的组合。DSH 原生工具支持两种来源：启动环境
+  `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN`，或在 DSH 设置页的
+  「Obsidian Local REST API 凭据」区保存。**启动环境优先**：环境里只要成对提供了值，就完全
+  使用环境凭据，页面凭据不参与；环境组合不完整/不合法/原点不匹配时直接报错，绝不回退到
+  页面凭据，也绝不把一种来源的 Key 与另一种来源的原点拼在一起。stdio MCP 没有 DSH 凭据
+  存储，只支持环境变量。
+- **页面凭据不进普通配置**：设置页保存的 Key 写入 DSH 宿主凭据存储（独立记录），不进
+  profile、`configForms`、状态摘要、日志或错误消息；接口只回来源、绑定原点与可写性等元数据，
+  从不回显 Key。记录遵循宿主凭据存储的作用域：同一宿主存储可能被本插件的多个配置共用，
+  不承诺按 profile 隔离或加密。轮换必须重新提交完整「Key + 绑定原点」；移除是显式确认的
+  独立操作，只删除页面凭据，不改环境变量、不动任何笔记。
+- **每次请求前核对绑定**：每次带认证的请求（含草稿试连/状态/工具调用）发送前都把规范化
+  原点与凭据绑定原点**精确比较**，不同即拒发。改 URL 不会重新绑定旧 Key；换服务 = 同时
+  更新环境凭据（重启）或重新保存页面凭据。
 - **设置页试连只读、同原点**：obsidian 草稿的「测试连接」只做只读探测（getStatus + 列举配置
   目录，恰好 2 个 GET），`write` 恒为 `null`，绝无写探针；草稿原点与启动环境令牌绑定原点
   不一致时，草稿指向的服务**收到 0 个请求**，返回 `OBSIDIAN_ORIGIN_MISMATCH`。「立即刷新」
@@ -252,7 +262,7 @@ dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
 
 ### 配置
 
-设置页 / profile 只暴露四个普通字段：
+设置页 / profile 的**普通设置**只有四个公开字段（凭据是独立的第五个区域，见下）：
 
 | 键 | 类型 | 默认 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -261,7 +271,14 @@ dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
 | `obsidian.timeoutMs` | number | `20000` | 否 | 一次工具调用的整个网络操作时限（1000–60000 毫秒） |
 | `obsidian.access` | `read` \| `create` \| `update` | `read` | 否 | 请求权限上限（≠ 实际写能力） |
 
-令牌与独占声明走启动环境（两个入口一致；stdio 示例）：
+DSH 原生工具的凭据有两种等价方式（stdio MCP 只支持环境变量）：
+
+1. **设置页**：在「Obsidian Local REST API 凭据」区填入 API Key 与绑定原点后保存；轮换与
+   移除都在同一区完成。
+2. **启动环境**：成对设置 `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN`
+   （示例见下）。环境凭据优先；只要环境里提供了任何一半，就不会回退到页面凭据。
+
+独占声明仍只走启动环境（两个入口一致；stdio 示例）：
 
 ```bash
 export AGENTMEMORY_MODE=obsidian
@@ -295,8 +312,10 @@ profile 示例（**令牌不进 profile**）：
 | code | 触发 | 处理方向 |
 | --- | --- | --- |
 | `OBSIDIAN_CONFIG_INVALID` | URL/folder/超时/access 不合法 | 修配置；错误里指明字段 |
-| `OBSIDIAN_TOKEN_MISSING` | 启动环境缺令牌，或令牌/绑定原点不成对 | 在受信环境补齐后重启 |
-| `OBSIDIAN_ORIGIN_MISMATCH` | 令牌绑定原点与配置原点不一致 | 更新受信环境里的绑定与令牌，重启 |
+| `OBSIDIAN_TOKEN_MISSING` | 两种来源都没有凭据；或启动环境只提供了 Key/绑定原点的一半 | 在设置页保存完整组合，或在受信环境成对补齐后重启 |
+| `OBSIDIAN_ORIGIN_MISMATCH` | 凭据绑定原点与配置原点不一致 | 让页面保存的原点与 `obsidian.url` 一致，或更新环境绑定后重启 |
+| `OBSIDIAN_CREDENTIAL_INVALID` | 页面保存的凭据格式不合法（空白字符、非回环原点等） | 重新保存完整 Key 与回环绑定原点 |
+| `OBSIDIAN_CREDENTIAL_STORE_UNAVAILABLE` | DSH 凭据存储不可用或不可写 | 使用启动环境变量方式 |
 | `OBSIDIAN_HTTP_FORBIDDEN` | 明文 HTTP 未显式开启 | 用 HTTPS；确需回环 HTTP 才设 `ALLOW_HTTP=1` |
 | `OBSIDIAN_TLS_ERROR` | 证书校验失败 | 修复证书 / 配置 Node 信任链；不关闭校验 |
 | `OBSIDIAN_UNREACHABLE` / `OBSIDIAN_TIMEOUT` / `OBSIDIAN_NETWORK_ERROR` | 连不上 / 超时限 / 其他网络错误 | 确认 Obsidian 与插件在跑、端口、时限设置 |
@@ -342,7 +361,7 @@ tool call
         ├─ mode=cloud → CloudBackend：url/username/password（不从旧配置继承）
         │     ├─ 读：ensureFresh()（TTL 内不联网）→ 从镜像 search/list/read
         │     └─ 写：写前补水 → PUT 远端 → 回读校验 → 写镜像 → 更新清单
-        └─ mode=obsidian → ObsidianBackend：url/folder/timeout/access + 启动环境令牌（成对）
+        └─ mode=obsidian → ObsidianBackend：url/folder/timeout/access + 凭据（环境优先，否则 DSH 凭据存储；成对）
               ├─ 读：逐层列举 + 逐篇读取（调用内预算）→ 与本地同一套纯函数检索/格式化
               └─ 写：默认拒绝（三阶段门槛；排队期间配置变化即取消）
 ```

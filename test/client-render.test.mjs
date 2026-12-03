@@ -53,7 +53,7 @@ const it = (name, fn) => (enabled ? test(name, fn) : test(name, { skip: '需要 
 
 const source = readFileSync(join(here, '..', 'client.js'), 'utf8')
 
-function setup({ status = null, testResult = null } = {}) {
+function setup({ status = null, testResult = null, credentialResponse = null } = {}) {
   const dom = sharedDom
   const win = dom.window
   win.document.body.innerHTML = '<div id="root"></div>'
@@ -71,6 +71,8 @@ function setup({ status = null, testResult = null } = {}) {
         config: { mode: 'local', local: { configured: '/tmp/lib', effectiveRoot: '/tmp/lib', source: 'local.root' }, cloud: { passwordSet: false } },
         status: { mode: 'local', root: '/tmp/lib', files: 3, markdownFiles: 3, publish: { supported: true } },
       }
+    } else if (path.startsWith('/api/agentmemory-library/obsidian-credentials')) {
+      body = credentialResponse ? await credentialResponse(path, init) : { ok: true, source: null, environment: 'absent', settings: 'missing', writable: true }
     } else if (path.startsWith('/api/agentmemory-library/test')) {
       body = testResult ?? { ok: true, mode: 'cloud', read: true, write: true, latencyMs: 12 }
     } else if (path.startsWith('/api/agentmemory-library/legacy')) {
@@ -210,6 +212,70 @@ const OBSIDIAN_STATUS = {
     publish: { supported: false },
   },
 }
+
+it('Obsidian credential UI is separate, clears the typed Key, and requires confirmation to remove', async (t) => {
+  const origin = 'https://127.0.0.1:27124'
+  const token = 'fixture-ui-only-key'
+  let settings = 'missing'
+  const { win, slots, calls, formState } = setup({
+    status: OBSIDIAN_STATUS,
+    credentialResponse(path, init) {
+      if (path.endsWith('/clear')) settings = 'missing'
+      else if (init.method === 'POST') settings = 'stored'
+      return { ok: true, source: 'environment', environment: 'valid', settings, origin, savedOrigin: settings === 'stored' ? origin : null, writable: true }
+    },
+  })
+  formState.value = { mode: 'obsidian', obsidian: { url: origin, folder: 'AgentMemory' } }
+  const root = createRoot(win.document.getElementById('root'))
+  t.after(() => act(async () => root.unmount()))
+  await act(async () => root.render(slots.components[0]()))
+  await flush()
+  const card = win.document.querySelector('[data-aml-obsidian-credentials]')
+  assert.ok(card, 'independent credential controls')
+  const key = card.querySelector('input[type=password]')
+  const bound = card.querySelector('input[type=text]')
+  assert.equal(key.value, '')
+  await type(win, key, token)
+  await type(win, bound, origin)
+  assert.equal(saveButton(win).disabled, true, 'credentials must not change the ordinary draft')
+  await type(win, obsidianInputs(win).folder, 'Other')
+  await click(win, saveButton(win))
+  assert.equal(calls.mutate.length, 1)
+  assert.doesNotMatch(JSON.stringify(calls.mutate), new RegExp(token))
+  const testButton = byText(win, '[data-aml-btn]', '测试连接')
+  await click(win, testButton)
+  assert.doesNotMatch(calls.fetch.find((row) => row.path.endsWith('/test')).init.body, new RegExp(token))
+  await click(win, byText(win, '[data-aml-obsidian-credentials] button', '保存凭据'))
+  const save = calls.fetch.find((row) => row.path.endsWith('/obsidian-credentials') && row.init.method === 'POST')
+  assert.deepEqual(JSON.parse(save.init.body), { token, origin })
+  assert.equal(save.init.redirect, 'error')
+  assert.equal(key.value, '')
+  assert.match(card.textContent, /环境变量正在覆盖配置页保存的凭据；修改页面凭据不会立即生效/)
+  assert.doesNotMatch(card.outerHTML, new RegExp(token))
+  win.confirm = () => false
+  await click(win, byText(win, '[data-aml-obsidian-credentials] button', '移除页面凭据'))
+  assert.equal(calls.fetch.some((row) => row.path.endsWith('/clear')), false)
+  win.confirm = () => true
+  await click(win, byText(win, '[data-aml-obsidian-credentials] button', '移除页面凭据'))
+  assert.deepEqual(JSON.parse(calls.fetch.find((row) => row.path.endsWith('/clear')).init.body), { confirm: true })
+  assert.match(card.textContent, /页面凭据已移除/)
+})
+
+it('Obsidian credential UI distinguishes invalid environment and disabled storage', async (t) => {
+  const { win, slots, formState } = setup({ credentialResponse: () => ({
+    ok: true, source: null, environment: 'invalid', settings: 'unavailable', writable: false,
+  }) })
+  formState.value = { mode: 'obsidian' }
+  const root = createRoot(win.document.getElementById('root'))
+  t.after(() => act(async () => root.unmount()))
+  await act(async () => root.render(slots.components[0]()))
+  await flush()
+  const card = win.document.querySelector('[data-aml-obsidian-credentials]')
+  assert.ok(card)
+  assert.match(card.textContent, /启动环境中的凭据不完整或无效.*不会回退/)
+  assert.match(card.textContent, /凭据存储不可用或不可写/)
+  assert.equal(byText(win, '[data-aml-obsidian-credentials] button', '保存凭据').disabled, true)
+})
 
 it('默认本地模式：只显示库根目录，状态卡出现生效路径', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -564,9 +630,10 @@ it('Obsidian 模式：分段控件第三项，渲染四个公开字段；不显�
   assert.match(text, /Vault 子目录/)
   assert.match(text, /请求超时（毫秒）/)
   assert.match(text, /请求权限上限/)
-  // 沿用 field() 组件的提示：原点不是 /mcp/，令牌经启动环境提供
+  // 普通字段只讲 REST 原点；凭据区独立说明保存与轮换
   assert.match(text, /不是 \/mcp\//)
-  assert.match(text, /令牌经启动环境/)
+  assert.match(text, /更改这里不会重绑已保存的 API Key/)
+  assert.match(text, /Obsidian Local REST API 凭据/)
   // local / cloud 字段不出现
   assert.equal(text.includes('库根目录'), false)
   assert.equal(text.includes('WebDAV 地址'), false)

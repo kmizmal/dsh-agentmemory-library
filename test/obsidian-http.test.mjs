@@ -92,6 +92,61 @@ test('rejectsUnboundOriginBeforeSocket：原点未绑定/令牌缺失 → socket
   }
 })
 
+test('请求路径和目录返回条目都拒绝 Windows 禁用名，且不访问违规路径', async (t) => {
+  const fx = await makeFixture()
+  t.after(() => fx.close())
+  const client = clientFor(fx)
+  for (const name of ['a:b.md', 'a?.md', 'a<.md', 'CON.md', 'COM¹.md', 'AUX .md', 'a%253Ab.md', 'a%20', '\ud800.md']) {
+    assert.throws(() => validateVaultRelative(`主题/${name}`), codeIs('OBSIDIAN_BAD_PATH'), name)
+    await assert.rejects(() => client.readNote(['主题', name]), codeIs('OBSIDIAN_BAD_PATH'), name)
+  }
+  assert.equal(fx.state.requests.length, 0)
+  fx.state.forgeEntries = ['NUL.md']
+  await assert.rejects(() => client.listDir([]), codeIs('OBSIDIAN_RESPONSE_INVALID'))
+  assert.equal(fx.state.requests.length, 1)
+})
+
+test('REST 客户端在 URL 解析前拒绝点段与空作用域', async (t) => {
+  const fx = await makeFixture()
+  t.after(() => fx.close())
+  await assert.rejects(() => clientFor(fx).listDir(['..']), codeIs('OBSIDIAN_BAD_PATH'))
+  await assert.rejects(() => clientFor(fx, { folderSegments: [] }).listDir([]), codeIs('OBSIDIAN_BAD_PATH'))
+  assert.equal(fx.state.requests.length, 0)
+})
+
+test('拒绝错误 MIME 或 URL 中的 userinfo，且不反射原始值', async (t) => {
+  const fx = await makeFixture()
+  t.after(() => fx.close())
+  fx.state.contentTypeOverride = TOKEN
+  const client = clientFor(fx)
+  for (const call of [() => client.getStatus(), () => client.readNote(['主题', 'a.md'])]) {
+    await assert.rejects(call, (error) => {
+      assert.equal(error.code, 'OBSIDIAN_RESPONSE_INVALID')
+      assertNoSecret(error, TOKEN, 'unexpected content-type')
+      return true
+    })
+  }
+  fx.state.contentTypeOverride = null
+  fx.state.encodingOverride = TOKEN
+  await assert.rejects(() => client.readNote(['主题', 'a.md']), (error) => {
+    assert.equal(error.code, 'OBSIDIAN_RESPONSE_INVALID')
+    assertNoSecret(error, TOKEN, 'unexpected content-encoding')
+    return true
+  })
+  fx.state.encodingOverride = null
+  fx.state.forgeEntries = [`../${TOKEN}.md`]
+  await assert.rejects(() => client.listDir([]), (error) => {
+    assert.equal(error.code, 'OBSIDIAN_RESPONSE_INVALID')
+    assertNoSecret(error, TOKEN, 'unexpected directory entry')
+    return true
+  })
+  assert.throws(() => normalizeObsidianOrigin(`https://user:${TOKEN}@127.0.0.1`), (error) => {
+    assert.equal(error.code, 'OBSIDIAN_CONFIG_INVALID')
+    assertNoSecret(error, TOKEN, 'rejected URL')
+    return true
+  })
+})
+
 test('strictTlsNoDowngrade：自签证书 → TLS_ERROR，绝不降级明文 http', async () => {
   const tlsFx = await startFakeObsidian({ token: TOKEN, https: true, files: stdFiles() })
   const plainFx = await makeFixture(new Map())
@@ -221,11 +276,11 @@ test('3xx 与非 identity 编码一律 RESPONSE_INVALID，绝不跟随/解压', 
   }
 })
 
-test('getStatus 必须验证 status/authenticated/versions.self，缺一 → RESPONSE_INVALID', async () => {
+test('getStatus 校验服务身份与版本，200 携带 authenticated:false 也报认证失败', async () => {
   const fx = await makeFixture()
   try {
     const client = clientFor(fx)
-    for (const mode of ['missingSelf', 'missingVersions', 'unauthenticated', 'notOk', 'notJson']) {
+    for (const mode of ['missingSelf', 'missingVersions', 'wrongManifest', 'notOk', 'notJson']) {
       fx.state.badJsonMode = mode
       await assert.rejects(() => client.getStatus(), (error) => {
         assert.equal(error.code, 'OBSIDIAN_RESPONSE_INVALID', mode)
@@ -233,6 +288,12 @@ test('getStatus 必须验证 status/authenticated/versions.self，缺一 → RES
         return true
       })
     }
+    fx.state.badJsonMode = 'unauthenticated'
+    await assert.rejects(() => client.getStatus(), (error) => {
+      assert.equal(error.code, 'OBSIDIAN_AUTH_FAILED')
+      assertNoSecret(error, TOKEN, '200 unauthenticated')
+      return true
+    })
     fx.state.badJsonMode = null
     const status = await client.getStatus()
     assert.equal(status.status, 'OK')
@@ -310,7 +371,20 @@ test('401 → AUTH_FAILED；错误消息与对象不泄露令牌', async () => {
   }
 })
 
-test('readNote 返回响应体内容版本（强 ETag 形态），HTTP ETag 不参与', async () => {
+test('readNote 按原始路径核对笔记，不二次解码或接受编码别名', async (t) => {
+  const files = stdFiles()
+  files.set('AgentMemory/主题/a%20b.md', '# 字面百分号')
+  const fx = await makeFixture(files)
+  t.after(() => fx.close())
+  const client = clientFor(fx)
+  const note = await client.readNote(['主题', 'a%20b.md'])
+  assert.equal(note.path, '主题/a%20b.md')
+  assert.equal(note.content, '# 字面百分号')
+  fx.state.badJsonMode = 'noteEncodedPath'
+  await assert.rejects(() => client.readNote(['主题', 'a.md']), codeIs('OBSIDIAN_TARGET_MISMATCH'))
+})
+
+test('readNote 返回已校验的响应体内容版本（ETag 形态），HTTP ETag 不参与', async () => {
   const fx = await makeFixture()
   try {
     const client = clientFor(fx)
@@ -319,7 +393,9 @@ test('readNote 返回响应体内容版本（强 ETag 形态），HTTP ETag 不�
     assert.equal(note.content, '# A\n第一行内容')
     assert.equal(note.stat.mtime, 1_700_000_500_000)
     assert.equal(note.stat.size, Buffer.byteLength('# A\n第一行内容'))
-    assert.match(note.version, /^"[0-9a-f]{64}"$/)
+    assert.match(note.version, /^"[0-9a-f]{6}"$/)
+    fx.state.badJsonMode = 'noteWrongVersion'
+    assert.equal((await client.readNote(['主题', 'a.md'])).version, null)
   } finally {
     await fx.close()
   }
@@ -392,9 +468,10 @@ test('预算统计真实：fixture 请求计数/响应字节与 budget 计数一
     const fixtureBytes = fx.state.requests.reduce((sum, entry) => sum + entry.respBytes, 0)
     assert.equal(budget.bytes, fixtureBytes, 'budget.bytes = 实际收到的响应体字节')
 
-    // 单响应上限：有 Content-Length 也一样流式拒绝（笔记 JSON 远大于 256 字节）
-    const small = new ObsidianBudget({ timeoutMs: 5000, maxResponseBytes: 256 })
-    await assert.rejects(() => client.readNote(['经验库', 'linux.md'], small), codeIs('OBSIDIAN_BUDGET_EXCEEDED'))
+    // 从已测的笔记 JSON 大小取上限，不依赖夹具字段或 token 的固定长度。
+    const noteBytes = fx.state.requests.at(-1).respBytes
+    const small = new ObsidianBudget({ timeoutMs: 5000, maxResponseBytes: noteBytes - 1 })
+    await assert.rejects(() => client.readNote(['主题', 'a.md'], small), codeIs('OBSIDIAN_BUDGET_EXCEEDED'))
     assert.equal(small.requests, 1, '被中止的请求也真实计入请求计数')
     assert.equal(fx.state.requests.length, budget.requests + 1)
   } finally {
@@ -618,7 +695,7 @@ test('putNote 条件写：坏条件一律 UPDATE_NOT_PERMITTED 且 0 出站；if
     // 有效创建条件：PUT → 204 + ETag（新内容版本），fixture 落盘
     const put = await client.putNote(['新笔记.md'], '# 条件写', { ifNoneMatch: '*' })
     assert.equal(put.status, 204)
-    assert.match(put.version, /^"[0-9a-f]{64}"$/)
+    assert.match(put.version, /^"[0-9a-f]{6}"$/)
     assert.equal(fx.files.get('AgentMemory/新笔记.md'), '# 条件写')
     // 同名再创建 → 上游 412 → OBSIDIAN_PRECONDITION_FAILED（调用方按语义映射 FILE_EXISTS）
     await assert.rejects(() => client.putNote(['新笔记.md'], '# y', { ifNoneMatch: '*' }), codeIs('OBSIDIAN_PRECONDITION_FAILED'))
