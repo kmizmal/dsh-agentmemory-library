@@ -381,22 +381,27 @@ tool call
 | code | 触发 | 行为 / 建议 |
 | --- | --- | --- |
 | `CONFIG_INVALID` | 必填项缺失/格式错 | 工具返回 `details[]`（字段级）；设置页把错误显示在输入框下 |
-| `CLOUD_AUTH_FAILED` | 401 | 不重试；提示检查账号/密码/应用专用密码 |
-| `CLOUD_FORBIDDEN` | 403 | 账号没有该目录权限 |
+| `CLOUD_AUTH_FAILED` | 401 | 不重试；提示检查账号/密码/应用专用密码。**不降级读镜像**（凭据失效时镜像内容不一定属于当前账号） |
+| `CLOUD_FORBIDDEN` | 403 | 账号没有该目录权限；同样**不降级** |
 | `CLOUD_NOT_FOUND` | 404 | URL 没指到库目录 |
 | `CLOUD_UNREACHABLE` | ECONNREFUSED / ENETUNREACH | 检查地址、端口、服务是否在跑 |
+| `CLOUD_CONNECTION_RESET` | ECONNRESET / EPIPE | 链路被重置（网关/反代常见）；与超时同属"网络类"，可降级读镜像 |
 | `CLOUD_DNS_FAILED` | ENOTFOUND / EAI_AGAIN | 检查域名拼写与 DNS |
 | `CLOUD_TIMEOUT` | 请求超过 `timeoutMs` | 不无限等；可调大超时 |
 | `CLOUD_TLS_ERROR` | 证书校验失败 | 自签名证书才打开 `insecureTls` |
 | `CLOUD_SERVER_ERROR` / `CLOUD_RATE_LIMITED` | 5xx / 429 | 按 `retries` 指数退避重试；仍失败则报错 |
 | `CLOUD_LIBRARY_TOO_LARGE` | 远端文件数 > 20000 | 拒绝整库镜像（防止把巨型 DAV 拖垮） |
+| `CLOUD_WRITE_CONFLICT` | 条件写被回 412 | 别人先改了同一个文件：远端与镜像都保持原样，先 `library_read` 拿到新版本再决定（**不要盲目重试**） |
+| `CLOUD_WRITE_NO_VERSION` | 覆盖已存在文件但服务端不给 ETag | 没有"我基于哪个版本改"的前提，拒绝覆盖；换支持 ETag 的服务端，或先换文件名新建 |
+| `MIRROR_IDENTITY_MISMATCH` | 镜像清单的 `identity` 与当前 URL+账号不符 | 该目录是另一个账号/另一个库的缓存，分毫不动；换一个空目录或清空后重新同步 |
+| `MIRROR_UNOWNED` | 显式 `cacheDir` 非空但没有清单 | 无法证明这目录归我们管，拒绝接管（不下载也不删除）；换空目录即可 |
 | `CLOUD_WRITE_NOT_APPLIED` | PUT 成功但回读内容不一致 | 服务端把覆盖写另存成了新文件名（某些服务端缺删除权限时会这样，见下「云端服务端要求」）；镜像不会被改，先 `library_read` 确认再决定是否重试（**不要盲目重试 append**） |
 | `CLOUD_WRITE_UNVERIFIED` | PUT 成功但回读失败 | 按已写入处理，结果带 `warning`（PUT 已 2xx，报失败会诱发重复 append） |
 | `CLOUD_WRITE_NORMALIZED` | 回读只差换行/BOM | 按成功处理（服务端做了归一化），`verified:false` |
 | `CLOUD_LIBRARY_TOO_DEEP` | 目录超过 12 层 | 拒绝用残缺清单覆盖镜像（否则深层文件会被当"远端已删"） |
 | `MIRROR_MASS_DELETE_GUARD` | 远端文件数骤降到 <20% | 不删本地镜像，只告警（防 URL 指错） |
 
-**读的降级**：远端连不上但镜像里已有内容 → 照常返回，带 `stale:true` 与 `warning`
+**读的降级（仅网络类失败）**：远端超时/拒连/连接重置，但镜像里已有内容 → 照常返回，带 `stale:true` 与 `warning`
 （"这是上次同步的副本，最后同步时间 …"），并在 5–60 秒退避窗口内不重复撞超时。
 **镜像为空 + 连不上 → 直接报错**，绝不返回空结果（空结果会被误读成"库里没有"）。
 
@@ -416,6 +421,13 @@ tool call
 | 目标是符号链接（`lstat` 判定） | `SYMLINK_WRITE_REFUSED` |
 | 最近已存在祖先的 `realpath` 在根外 | `PATH_ESCAPES_LIBRARY` |
 | `_index.json` / `_索引.md`（索引生成物） | `INDEX_FILE_WRITE_REFUSED` |
+| 读/列举时目标是符号链接 | `SYMLINK_READ_REFUSED` |
+| 读/列举时 `realpath` 落在库根外 | `PATH_ESCAPES_LIBRARY` |
+
+**只读侧同样校验**：`library_read` / `library_search` / `library_list` 对命中路径做 `lstat` +
+`realpath` 检查 —— 库里的符号链接不会被跟随（否则一个 `ln -s /etc` 就能把库外文件读出来），
+目录软链成环也不会让遍历挂死。检索结果里的 `path` 一律是 **POSIX 分隔符**（`主题/note.md`），
+与 WebDAV 的 rel 一致，不再随操作系统变化。
 
 云端模式的写入目标先过同一套校验（相对镜像根），再拼 WebDAV 相对路径 ——
 路径不可能逃出 `cloud.url` 指的那个目录。写入本地走**同目录临时文件 + rename**（原子）。
@@ -472,6 +484,27 @@ HTTP 接口（`/api/agentmemory-library/*`）有两道闸：DSH 的信任栅栏
    `_index.json` 里的 tags 仍由 `sync.mjs` 生成，所以那边保持旧行为。
 2. **不做 `process.exit`**。脚本用退出码 0/1/2 表达「有结果 / 无结果 / 用法错」；
    插件返回 `ok:true, total:0` 或 `{ok:false, code}`。
+
+## 行为变更（安全修复）
+
+这一版修掉 11 个数据安全/一致性问题，其中若干条**会改变可观察行为**，升级前先看这张表：
+
+| 编号 | 问题 | 现在怎么做 | 升级要注意 |
+| --- | --- | --- | --- |
+| G1 | 镜像清理按"磁盘上有什么"决定删什么，会删掉用户/别的工具放进镜像的文件 | 只删「上轮清单 ∩ 本机镜像」里登记过的文件；本轮任一文件失败就整轮不删 | 手工放进镜像的文件不再被清掉 |
+| G2 | 镜像按 URL 命名、401/403 仍降级读缓存 → 换账号会读到别人的缓存 | 默认目录按「URL+账号」哈希；清单记 `identity`；身份不符/无主目录拒绝接管；认证失败直接报错 | 默认镜像目录会换名，**首次升级重新下载一份**（旧目录保留不动） |
+| G3 | 写入不带版本前提，两个客户端后写覆盖先写 | 覆盖带 `If-Match`、创建带 `If-None-Match: *`；412 → `CLOUD_WRITE_CONFLICT`；无 ETag 不给覆盖 | 服务端需支持条件请求（copyparty/Nextcloud 支持）；不支持且已存在文件时会报 `CLOUD_WRITE_NO_VERSION` |
+| G4 | 检索/读取跟随符号链接，可读到库外文件 | 只读侧也做 `lstat`+`realpath`：软链不跟随、环不挂死 | 依赖软链组织库内文件的用法不再生效 |
+| G5 | 只比 URL 就复用密码，改账号会把旧密码发出去 | 地址**和**账号都相同才复用；否则要求重填（`CLOUD_CREDENTIAL_REBIND_REQUIRED`） | 换账号时要重新填密码 |
+| G6 | 无 ETag 时按"字节数不同"判断变化，同长改动读不到 | 无 ETag 一律重下正文；`status` 里给 `freshness` 统计 | 无 ETag 的服务端流量会略增 |
+| G7 | CRLF 文档的 frontmatter 解析失败，摘要/标签丢失 | 解析前统一转 LF | 无 |
+| G8 | `titlesOnly` 的计数与 `matches` 取自全文 | 只统计 frontmatter 范围 | 计数会变小，与 `titlesOnly` 语义一致 |
+| G9 | MCP 的环境配置被归一化两次，`AGENTMEMORY_PUBLISH_SCRIPT` 被默认值顶掉 | 适配器移到 `lib/mcp-config.mjs`，只归一化一次 | 自定义发布脚本路径现在真的生效 |
+| G10 | Obsidian 目录 404 时页面显示「读取 ✓」 | 分开报「服务认证 ✓」与「目录可读 / 未确认」 | 结论更保守，不再把"认证过了"当成"目录能读" |
+| G11 | 原子写用临时文件替换，丢了原文件权限位 | 复制原 `mode`（默认 `0o600`）后再 rename | 组可读等共享权限得以保留 |
+
+`library_status` 的云端段新增 `identity` / `ownership` / `freshness`，`cacheDirSource` 的默认值文案
+由「按 URL 哈希」改为「按身份哈希」。
 
 ## 测试
 

@@ -85,9 +85,9 @@ test('显式 root 参数优先于环境变量', () => {
   const saved = process.env.AGENTMEMORY_ROOT
   try {
     process.env.AGENTMEMORY_ROOT = '/tmp/from-env'
-    assert.equal(resolveLibraryRoot('/tmp/from-arg'), '/tmp/from-arg')
-    assert.equal(resolveLibraryRoot(''), '/tmp/from-env')
-    assert.equal(resolveLibraryRoot(undefined), '/tmp/from-env')
+    assert.equal(resolveLibraryRoot('/tmp/from-arg'), path.resolve('/tmp/from-arg'))
+    assert.equal(resolveLibraryRoot(''), path.resolve('/tmp/from-env'))
+    assert.equal(resolveLibraryRoot(undefined), path.resolve('/tmp/from-env'))
   } finally {
     if (saved === undefined) delete process.env.AGENTMEMORY_ROOT
     else process.env.AGENTMEMORY_ROOT = saved

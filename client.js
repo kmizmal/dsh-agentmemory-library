@@ -636,12 +636,37 @@
           jpost('/test', payload)
             .then(function (data) {
               if (data && data.ok) {
-                var bits = ['读取 ✓']
-                if (data.write === true) bits.push('写入 ✓')
-                if (data.write === false) bits.push('写入 ✗（' + (data.writeCode || '无权限') + '）')
+                var bits = []
+                var kind = 'ok'
+                if (data.mode === 'obsidian') {
+                  // 认证成功 ≠ 目录可读：上游对「目录不存在」和「目录没有被索引的后代」
+                  // 都回 404，这里只能如实说「未确认」，不能替它下结论。
+                  var fc = data.folderCheck || {}
+                  bits.push('服务认证 ✓')
+                  if (data.authenticated === false) {
+                    bits[0] = '服务认证 ✗'
+                    kind = 'bad'
+                  }
+                  if (fc.status === 'ok') bits.push('目录可读 ✓')
+                  else if (fc.status === 'empty') bits.push('目录可读 ✓（暂无笔记）')
+                  else if (fc.status === 'undetermined') {
+                    bits.push('目录可读 未确认')
+                    kind = 'info'
+                  } else {
+                    bits.push('目录可读 未确认')
+                    kind = 'info'
+                  }
+                } else {
+                  bits.push('读取 ✓')
+                  if (data.write === true) bits.push('写入 ✓')
+                  if (data.write === false) {
+                    bits.push('写入 ✗（' + (data.writeCode || '无权限') + '）')
+                    kind = 'bad'
+                  }
+                }
                 setTest({
                   phase: 'done',
-                  kind: data.write === false ? 'bad' : 'ok',
+                  kind: kind,
                   text: '连接成功：' + bits.join('，') + ' · 延迟 ' + (data.latencyMs || 0) + 'ms',
                 })
               } else {
@@ -922,7 +947,7 @@
                     id: 'cacheDir',
                     label: '本地镜像目录',
                     value: current('cacheDir'),
-                    placeholder: (status && status.config && status.config.cloud && status.config.cloud.cacheDir) || '留空=~/.cache/dsh-agentmemory-library/<URL 哈希>',
+                    placeholder: (status && status.config && status.config.cloud && status.config.cloud.cacheDir) || '留空=~/.cache/dsh-agentmemory-library/<身份哈希：URL+账号>',
                     hint: '远端文件的本地缓存；删掉它等于强制全量重新同步。',
                     error: errors.cacheDir,
                     onChange: function (v) { edit('cacheDir', v) },

@@ -202,26 +202,34 @@ test('离线：有镜像 → 读得到但带 stale 警告；无镜像 → 直接
   const backend = backendFor(dav, mirror)
   await backend.list('')
 
-  // 把 URL 换成一个没人听的端口：模拟网络断了（同一份镜像还在）
-  const dead = backendFor(
-    { ...dav, url: 'http://127.0.0.1:1/dav/' },
-    mirror,
-  )
-  // 第一次 refresh 会失败，随后走退避窗口
-  const result = await dead.ensureFresh({ force: true })
-  assert.equal(result.ok, false)
-  assert.equal(result.stale, true)
-  const read = await dead.read('a.md')
-  assert.equal(read.stale, true)
-  assert.match(read.warning.message, /上次同步的镜像/)
-  assert.ok(read.content.includes('缓存内容'))
+  // 链路断掉（URL 与账号都不变，只销毁连接）：同一份镜像还在
+  // —— 注意不能靠「换个 URL」来模拟断网：换了 URL 就是换了库，按 G2 必须拒绝复用旧镜像。
+  dav.state.offline = true
+  try {
+    const dead = backendFor(dav, mirror)
+    // 第一次 refresh 会失败，随后走退避窗口
+    const result = await dead.ensureFresh({ force: true })
+    assert.equal(result.ok, false)
+    assert.equal(result.stale, true)
+    const read = await dead.read('a.md')
+    assert.equal(read.stale, true)
+    assert.match(read.warning.message, /上次同步的镜像/)
+    assert.ok(read.content.includes('缓存内容'))
 
-  // 空镜像 + 连不上 ⇒ 必须报错，不能装作"库里没有"
-  const empty = backendFor({ ...dav, url: 'http://127.0.0.1:1/dav/' }, mirrorFor('empty-mirror'))
-  await assert.rejects(() => empty.search('任何'), (error) => {
-    assert.equal(error.code, 'CLOUD_UNREACHABLE')
-    return true
-  })
+    // 空镜像 + 连不上 ⇒ 必须报错，不能装作"库里没有"
+    const empty = backendFor(dav, mirrorFor('empty-mirror'))
+    await assert.rejects(() => empty.search('任何'), (error) => {
+      // ECONNRESET → CLOUD_CONNECTION_RESET；拒连/不可达 → CLOUD_UNREACHABLE。
+      // 断言的是「网络失败必须报错而不是回空结果」，不锁定具体内核错误码。
+      assert.ok(
+        ['CLOUD_UNREACHABLE', 'CLOUD_CONNECTION_RESET'].includes(error.code),
+        `意外的错误码：${error.code}`,
+      )
+      return true
+    })
+  } finally {
+    dav.state.offline = false
+  }
 })
 
 test('replace：云端同样走"唯一命中"语义，改完立刻能搜到', async () => {

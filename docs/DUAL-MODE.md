@@ -68,7 +68,7 @@
 
   cloud: {                            // 云端模式：WebDAV
     url, username, password,          // 必填三项（password 是 secret 角色）
-    cacheDir,                         // 本地镜像目录（留空=按 URL 哈希）
+    cacheDir,                         // 本地镜像目录（留空=按身份哈希：URL+账号）
     refreshTtlMs, timeoutMs, retries, // 行为参数
     insecureTls,                      // 自签名证书
   },
@@ -264,18 +264,39 @@ URL 拼接按段 `encodeURIComponent`；响应 href 统一相对**库根**解析
 ### 6.2 镜像同步
 
 ```
-manifest = <cacheDir>/.dsh-mirror.json   // {url, syncedAt, files:{rel:{etag,size,mtime}}}
+manifest = <cacheDir>/.dsh-mirror.json
+         // {identity, url, username, syncedAt, files:{rel:{etag,size,mtime}}}
 refresh():
-  remote = walk()                       // Map<rel, {size, etag, mtime}>
+  assertOwnership()                     // 见下「镜像归属」
+  remote = walk()                       // Map<rel, {size, etag, mtime}>；枚举不完整就抛错
   for rel in remote:
-    本地缺失 / etag 变了 / 无 etag 且 size 变了 → 下载（并发 4，单文件失败只记 warning）
-  远端没有、镜像有的文件 → 删除
-  远端 0 个文件但镜像非空 → 不删，warning MIRROR_REMOTE_EMPTY
-  远端文件数 < 镜像的 20%（且镜像 ≥20 个） → 不删，warning MIRROR_MASS_DELETE_GUARD
+    本地缺失 / 有 etag 且变了 / 无 etag（判不了新鲜度）→ 下载
+                                        // 并发 4，单文件失败只记 warning
+  managed = 上轮清单里的 rel ∩ 本地存在的 rel
+  远端没有的 managed 文件 → 删除，但必须同时满足：
+    本轮 failed 为空（枚举完整）          否则跳过删除并 warning
+    远端 0 个文件但镜像非空 → 不删，warning MIRROR_REMOTE_EMPTY
+    远端文件数 < 镜像的 20%（且镜像 ≥20 个） → 不删，warning MIRROR_MASS_DELETE_GUARD
   单文件 href 先过 resolveInside（防编码斜杠 `a%2F..%2F` 逃出镜像根）
-  写回 manifest
+  写回 manifest（含 identity）
 ```
 
+- **镜像归属（G1/G2）**：清单里记 `identity`（规范化 URL + 账号名的 sha1 前 12 位，不含密码）。
+  默认镜像目录名就是这个 identity，所以我们只会认领**自己写过清单**的目录：
+  - 清单 identity ≠ 当前身份 → `MIRROR_IDENTITY_MISMATCH`，原目录分毫不动；
+  - 目录非空但没有清单 → `MIRROR_UNOWNED`（显式配的 cacheDir 可能是别人的，不能顺手接管再删）；
+  - 空目录 → 正常认领（`ownership: 'empty'`）；默认路径下非空且无清单 → `adopted`。
+  升级影响：旧版默认目录按 URL 哈希，新版按身份哈希 —— **会换到新目录重新下载一份**，
+  旧目录保持原样（不删、不接管），确认无碍后可自行清理。
+- **清理只动自己登记过的文件**：删除循环只遍历「上轮清单 ∩ 本机镜像」，镜像里用户手工放的
+  文件、别的工具写的文件一律不碰；并且**本轮有任一文件下载失败就整轮不删**（枚举残缺时
+  「远端没有」可能只是没读到，不是删了）。
+- **认证类错误不降级（G2）**：401/403 说明凭据失效或无权 —— 此时镜像内容**不能**再当作当前
+  账号的库来读（换了账号后旧密码失效，读到的会是别人的缓存），因此直接报错；只有网络类
+  失败（超时/拒连/重置）才走 `stale` 降级。
+- **条件写（G3）**：覆盖写带 `If-Match: <上轮拿到的 ETag>`，创建带 `If-None-Match: *`。
+  服务端回 412 → `CLOUD_WRITE_CONFLICT`（别人先改了），镜像不动，请先 `library_read` 再决定；
+  服务端不提供 ETag 又已存在该文件 → `CLOUD_WRITE_NO_VERSION`，拒绝覆盖（没有安全前提就不动远端）。
 - **TTL**：`refreshTtlMs` 内不联网；`0` = 每次工具调用都对账。
 - **失败退避**：一次失败后在 `max(5s, min(ttl, 60s))` 窗口内不再重试，避免每个工具调用都撞超时。
 - **写穿**：`PUT` 成功才写镜像；`PUT` 失败镜像不动（无"本地改了远端没有"的分叉）。

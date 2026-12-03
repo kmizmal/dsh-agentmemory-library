@@ -2,6 +2,7 @@
  * 双模式配置层的单测：归一化、兼容字段、互斥校验、生效值优先级、签名。
  */
 import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
 import { test } from 'node:test'
 import {
   DEFAULT_CLOUD,
@@ -159,12 +160,12 @@ test('resolveEffective：local.root > root > AGENTMEMORY_ROOT > 旧配置 localR
   const legacy = { localRoot: '/from/legacy' }
   assert.equal(
     resolveEffective(readConfig({ local: { root: '/from/local' }, root: '/from/legacyfield' }), { env: {}, legacy }).local.root,
-    '/from/local',
+    resolve('/from/local'),
   )
-  assert.equal(resolveEffective(readConfig({ root: '/from/legacyfield' }), { env: {}, legacy }).local.root, '/from/legacyfield')
-  assert.equal(resolveEffective(readConfig({}), { env: { AGENTMEMORY_ROOT: '/from/env' }, legacy }).local.root, '/from/env')
-  assert.equal(resolveEffective(readConfig({}), { env: {}, legacy }).local.root, '/from/legacy')
-  assert.equal(resolveEffective(readConfig({}), { env: {}, legacy: null }).local.root, DEFAULT_ROOT)
+  assert.equal(resolveEffective(readConfig({ root: '/from/legacyfield' }), { env: {}, legacy }).local.root, resolve('/from/legacyfield'))
+  assert.equal(resolveEffective(readConfig({}), { env: { AGENTMEMORY_ROOT: '/from/env' }, legacy }).local.root, resolve('/from/env'))
+  assert.equal(resolveEffective(readConfig({}), { env: {}, legacy }).local.root, resolve('/from/legacy'))
+  assert.equal(resolveEffective(readConfig({}), { env: {}, legacy: null }).local.root, resolve(DEFAULT_ROOT))
 })
 
 test('resolveEffective：来源标签能说清"这个路径哪来的"', () => {
@@ -192,7 +193,7 @@ test('resolveEffective：云端模式不从旧配置继承密码/地址（显式
   assert.equal(effective.cloud.host, 'dav')
 })
 
-test('resolveEffective：镜像目录默认按 URL 哈希，显式配置优先', () => {
+test('resolveEffective：镜像目录默认按身份（URL+账号）哈希，显式配置优先', () => {
   const a = resolveEffective(readConfig({ mode: 'cloud', cloud: { url: 'https://dav/a/', username: 'u', password: 'p' } }), {
     env: {},
     legacy: null,
@@ -203,13 +204,13 @@ test('resolveEffective：镜像目录默认按 URL 哈希，显式配置优先',
   })
   assert.notEqual(a.cloud.cacheDir, b.cloud.cacheDir)
   assert.match(a.cloud.cacheDir, /dsh-agentmemory-library/)
-  assert.equal(a.cloud.cacheDirSource, '默认（按 URL 哈希）')
+  assert.equal(a.cloud.cacheDirSource, '默认（按身份哈希）')
 
   const explicit = resolveEffective(
     readConfig({ mode: 'cloud', cloud: { url: 'https://dav/a/', username: 'u', password: 'p', cacheDir: '/var/cache/x' } }),
     { env: {}, legacy: null },
   )
-  assert.equal(explicit.cloud.cacheDir, '/var/cache/x')
+  assert.equal(explicit.cloud.cacheDir, resolve('/var/cache/x'))
   assert.equal(explicit.cloud.cacheDirSource, '配置')
 })
 

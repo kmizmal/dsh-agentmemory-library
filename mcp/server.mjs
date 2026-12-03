@@ -20,6 +20,7 @@
 import { createInterface } from 'node:readline'
 import { BackendPool } from '../lib/backend.mjs'
 import { inspectConfig, readConfig, readLegacyFile, resolveEffective, signatureOf } from '../lib/config.mjs'
+import { configFromEnv } from '../lib/mcp-config.mjs'
 import { runPublish } from '../lib/publish.mjs'
 
 /** 协议版本：客户端请求的版本若在支持列表里就回声，否则用最新。 */
@@ -27,38 +28,8 @@ const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05']
 const LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 const SERVER_INFO = { name: 'agentmemory-library', version: '0.3.0' }
 
-/** 从环境变量拼出与插件同形的配置对象。 */
-function configFromEnv(env = process.env) {
-  const pick = (key) => (env[key] ?? '').trim()
-  const mode = pick('AGENTMEMORY_MODE') || 'local'
-  return readConfig({
-    mode,
-    // 兼容字段：AGENTMEMORY_ROOT 与插件里 local.root 的关系一致（local.root 优先）
-    root: pick('AGENTMEMORY_ROOT'),
-    local: { root: pick('AGENTMEMORY_LOCAL_ROOT') },
-    cloud: {
-      url: pick('AGENTMEMORY_CLOUD_URL'),
-      username: pick('AGENTMEMORY_CLOUD_USERNAME'),
-      password: env.AGENTMEMORY_CLOUD_PASSWORD ?? '',
-      cacheDir: pick('AGENTMEMORY_CLOUD_CACHE_DIR'),
-      refreshTtlMs: Number(pick('AGENTMEMORY_CLOUD_REFRESH_TTL_MS') || 60_000),
-      timeoutMs: Number(pick('AGENTMEMORY_CLOUD_TIMEOUT_MS') || 20_000),
-      retries: Number(pick('AGENTMEMORY_CLOUD_RETRIES') || 2),
-      insecureTls: pick('AGENTMEMORY_CLOUD_INSECURE_TLS') === '1',
-    },
-    // Obsidian 只收四个公开字段；令牌/绑定原点不进 config —— 后端构造时经
-    // resolveObsidianConfig 从启动环境自取（成对校验 + 原点绑定在那里做）。
-    obsidian: {
-      url: pick('AGENTMEMORY_OBSIDIAN_URL'),
-      folder: pick('AGENTMEMORY_OBSIDIAN_FOLDER'),
-      timeoutMs: Number(pick('AGENTMEMORY_OBSIDIAN_TIMEOUT_MS') || 20_000),
-      access: pick('AGENTMEMORY_OBSIDIAN_ACCESS') || 'read',
-    },
-    publishScript: pick('AGENTMEMORY_PUBLISH_SCRIPT') || undefined,
-    defaultLimit: Number(pick('AGENTMEMORY_DEFAULT_LIMIT') || 10),
-    maxReadBytes: Number(pick('AGENTMEMORY_MAX_READ_BYTES') || 524_288),
-  })
-}
+// G9：适配器移到 lib 侧（无副作用、可单测）。这里保留同名再导出，外部 import 不受影响。
+export { configFromEnv } from '../lib/mcp-config.mjs'
 
 /** 当前生效配置 + 后端（配置坏了就抛 LibraryError，由调用方转成 MCP 错误结果）。 */
 const pool = new BackendPool({ logger: (m) => process.stderr.write(`[agentmemory-mcp] ${m}\n`) })

@@ -37,7 +37,17 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
     /** 额外塞进 PROPFIND 的原始 href（测越界路径过滤） */
     extraHrefs: [],
     failPropfind: 0,
+    /** 模拟网络断掉：直接销毁连接（客户端看到 ECONNRESET），URL 与身份保持不变 */
+    offline: false,
     delayMs: 0,
+    /** 模拟不返回 ETag 的服务端（条件写就失去了安全前提） */
+    stripEtag: false,
+    /** 只让 PUT 响应不带 ETag（PROPFIND 照常给）：逼客户端自己现查版本 */
+    stripPutEtag: false,
+    /** 每次 PUT 记录协商头，供「条件写真的发出去了」的断言用 */
+    putChecks: [],
+    /** 非空时要求这个密码（模拟轮换密码后旧凭据失效） */
+    requirePassword: '',
     lastAuth: null,
     requests: [],
   }
@@ -62,7 +72,7 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
       isDir ? '<D:resourcetype><D:collection/></D:resourcetype>' : '<D:resourcetype/>',
       isDir ? '' : `<D:getcontentlength>${buf.length}</D:getcontentlength>`,
       isDir ? '' : '<D:getlastmodified>Wed, 12 Nov 2026 08:00:00 GMT</D:getlastmodified>',
-      isDir ? '' : `<D:getetag>"${buf.length}-${hash(buf)}"</D:getetag>`,
+      isDir || state.stripEtag ? '' : `<D:getetag>"${buf.length}-${hash(buf)}"</D:getetag>`,
       '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>',
       '</D:response>',
     ]
@@ -98,9 +108,30 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
   }
 
   const server = http.createServer(async (req, res) => {
+    if (state.offline) {
+      // 模拟链路断掉：URL/账号都没变，只是连不上（区别于「换了服务器」）
+      req.socket.destroy()
+      return
+    }
     state.requests.push(`${req.method} ${req.url}`)
     if (state.delayMs) await new Promise((r) => setTimeout(r, state.delayMs))
-    if (req.headers.authorization !== state.auth) {
+    // 认证：默认只认 startFakeDav 那组 Basic 凭据；state.requirePassword 非空时
+    // 改判「密码是否等于它」，用来模拟密码轮换后旧凭据失效（401）。
+    const decodePass = (header) => {
+      try {
+        return Buffer.from(String(header ?? '').replace(/^Basic\s+/i, ''), 'base64')
+          .toString('utf8')
+          .split(':')
+          .slice(1)
+          .join(':')
+      } catch {
+        return ''
+      }
+    }
+    const authorized = state.requirePassword
+      ? decodePass(req.headers.authorization) === state.requirePassword
+      : req.headers.authorization === state.auth
+    if (!authorized) {
       res.writeHead(401, { 'www-authenticate': 'Basic realm="fake"' })
       res.end()
       return
@@ -178,6 +209,24 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
         res.end('boom')
         return
       }
+      const ifMatch = String(req.headers['if-match'] ?? '')
+      const ifNoneMatch = String(req.headers['if-none-match'] ?? '')
+      state.putChecks.push({ ifMatch, ifNoneMatch })
+      // 条件写：真正的 WebDAV 服务端会这样判（412 = 前提不成立）
+      const current = files.get(rel)
+      if (ifNoneMatch === '*' && current) {
+        res.writeHead(412)
+        res.end('precondition failed')
+        return
+      }
+      if (ifMatch) {
+        const etag = current ? `"${current.length}-${hash(current)}"` : ''
+        if (!current || ifMatch !== etag) {
+          res.writeHead(412)
+          res.end('precondition failed')
+          return
+        }
+      }
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
       let buf = Buffer.concat(chunks)
@@ -185,7 +234,7 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
       ensureDirs(rel)
       const target = state.renameOnOverwrite && files.has(rel) ? `${rel}-${Date.now().toString(36)}.md` : rel
       files.set(target, buf)
-      res.writeHead(201, { etag: `"${buf.length}-${hash(buf)}"` })
+      res.writeHead(201, state.stripPutEtag ? {} : { etag: `"${buf.length}-${hash(buf)}"` })
       res.end()
       return
     }

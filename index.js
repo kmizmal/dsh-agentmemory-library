@@ -97,7 +97,7 @@ export const Config = z.object({
       .string()
       .default('')
       .volatile()
-      .description('云端模式：本地镜像目录（绝对路径）。留空 = ~/.cache/dsh-agentmemory-library/<URL 哈希>'),
+      .description('云端模式：本地镜像目录（绝对路径）。留空 = ~/.cache/dsh-agentmemory-library/<身份哈希（URL+账号）>'),
     refreshTtlMs: z
       .natural()
       .min(0)

@@ -55,7 +55,7 @@ const codeOf = (fn) => {
 test('遍历跳过点文件与索引生成物', () => {
   const root = makeLibrary()
   const rels = allMarkdown(root).map((f) => f.rel).sort()
-  assert.deepEqual(rels, ['00 总览.md', path.join('主题', 'copyparty 自建资料库.md'), path.join('经验库', '踩坑.md')].sort())
+  assert.deepEqual(rels, ['00 总览.md', '主题/copyparty 自建资料库.md', '经验库/踩坑.md'].sort())
 })
 
 test('全文检索：单词命中', () => {
@@ -70,7 +70,7 @@ test('全文检索：多词 AND（同一行内同时出现）', () => {
   const r = search(root, 'copyparty daw')
   assert.equal(r.total, 1)
   assert.equal(r.hits[0].matches.length, 1, 'AND 是按行匹配，不是按文件')
-  assert.equal(r.hits[0].path, path.join('主题', 'copyparty 自建资料库.md'))
+  assert.equal(r.hits[0].path, '主题/copyparty 自建资料库.md')
 })
 
 test('全文检索：tag 过滤', () => {
@@ -209,7 +209,7 @@ test('写入后能被检索到（同一份实现闭环）', () => {
   writeFile(root, '主题/闭环.md', doc('summary: 闭环验证', '# 闭环\n\n独特标记 zzzqqq'))
   const r = search(root, 'zzzqqq')
   assert.equal(r.total, 1)
-  assert.equal(r.hits[0].path, path.join('主题', '闭环.md'))
+  assert.equal(r.hits[0].path, '主题/闭环.md')
 })
 
 test('limit：0 / 负数被钳到 1，不会把整库命中塞回模型', () => {
@@ -343,7 +343,7 @@ test('searchDocuments：EMPTY_QUERY 与畸形文档防御性跳过', () => {
 
 test('formatReadDocument parity：整篇 / 行区间 / 越界 / 非法 lines / maxBytes', () => {
   const root = makeParityLibrary()
-  const rel = path.join('经验库', '长文.md')
+  const rel = '经验库/长文.md'
   const abs = path.join(root, rel)
   const st = fs.statSync(abs)
   const mkDoc = () => ({ path: rel, content: fs.readFileSync(abs, 'utf8'), size: st.size, mtime: st.mtimeMs })
@@ -382,10 +382,10 @@ test('pickDocumentPath parity：精确 / basename / 唯一包含 / 歧义候选�
   const paths = allMarkdown(root).map((f) => f.rel)
   const relOfResolve = (frag) => {
     const abs = resolveFile(root, frag)
-    return abs ? path.relative(root, abs) : undefined
+    return abs ? path.relative(root, abs).split(path.sep).join('/') : undefined
   }
   // 命中层一一对齐：精确 rel、basename（含大小写不敏感）、唯一归一化包含
-  for (const frag of ['00 总览.md', path.join('经验库', '踩坑.md'), '踩坑.md', 'notes.md', '长文', '网络调试笔记']) {
+  for (const frag of ['00 总览.md', '经验库/踩坑.md', '踩坑.md', 'notes.md', '长文', '网络调试笔记']) {
     assert.equal(pickDocumentPath(paths, frag), relOfResolve(frag), `frag=${frag}`)
   }
   // 无命中：两边都 undefined

@@ -1,0 +1,184 @@
+/**
+ * G1 / G2：镜像归属与账号隔离。
+ *
+ * 这一组钉死三件事：
+ * 1) 默认镜像目录按「规范化 URL + 账号」派生（不是只按 URL），换账号不会读到别人的缓存；
+ * 2) 镜像只会删除**自己清单里记录过**的文件，陌生文件一律不碰；
+ * 3) 身份不匹配 / 非空且无清单的目录一律拒绝接管（保留原样），401/403 不再降级读缓存。
+ */
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, before, test } from 'node:test'
+import { CloudBackend } from '../lib/cloud.mjs'
+import { DEFAULT_CACHE_ROOT, mirrorIdentityOf, readConfig, resolveEffective } from '../lib/config.mjs'
+import { startFakeDav } from './helpers/fake-dav.mjs'
+
+const work = mkdtempSync(join(tmpdir(), 'aml-mirror-'))
+let counter = 0
+const nextDir = () => join(work, `case-${(counter += 1)}`)
+
+const effectiveFor = (dav, overrides = {}) =>
+  resolveEffective(
+    readConfig({
+      mode: 'cloud',
+      cloud: {
+        url: dav.url,
+        username: 'tester',
+        password: 'secret',
+        refreshTtlMs: 0,
+        timeoutMs: 3000,
+        retries: 0,
+        ...overrides,
+      },
+    }),
+    { env: {}, legacy: null },
+  )
+
+let dav
+before(async () => {
+  dav = await startFakeDav()
+})
+after(async () => {
+  await dav.close()
+  rmSync(work, { recursive: true, force: true })
+})
+
+const reset = () => {
+  dav.files.clear()
+  dav.state.propfindStatus = 0
+  dav.state.propfindBody = ''
+  dav.state.putStatus = 0
+  dav.state.failPut = false
+  dav.state.requirePassword = ''
+  dav.state.renameOnOverwrite = false
+}
+
+test('身份派生：默认镜像目录按 URL+账号，换账号换目录，同账号稳定', () => {
+  const davUrl = 'https://dav.example.test/dav/library/'
+  const a = mirrorIdentityOf({ url: davUrl, username: 'alice' })
+  const b = mirrorIdentityOf({ url: davUrl, username: 'bob' })
+  const a2 = mirrorIdentityOf({ url: 'https://dav.example.test/dav/library', username: 'alice' })
+  assert.equal(a, a2, '只差结尾斜杠不应换身份')
+  assert.notEqual(a, b, '换账号必须换身份')
+
+  const dirA = resolveEffective(readConfig({ mode: 'cloud', cloud: { url: davUrl, username: 'alice' } }), {
+    env: {},
+    legacy: null,
+  }).cloud.cacheDir
+  const dirB = resolveEffective(readConfig({ mode: 'cloud', cloud: { url: davUrl, username: 'bob' } }), {
+    env: {},
+    legacy: null,
+  }).cloud.cacheDir
+  assert.notEqual(dirA, dirB, '不同账号的默认镜像必须分开')
+  assert.ok(dirA.startsWith(DEFAULT_CACHE_ROOT), '默认镜像仍在默认根下')
+  // 密码不参与身份：同一账号改密码仍是同一个镜像
+  const dirA2 = resolveEffective(
+    readConfig({ mode: 'cloud', cloud: { url: davUrl, username: 'alice', password: 'rotated' } }),
+    { env: {}, legacy: null },
+  ).cloud.cacheDir
+  assert.equal(dirA, dirA2)
+})
+
+test('清单记录身份；陌生文件永不被镜像清理删除', async () => {
+  reset()
+  dav.files.set('笔记/a.md', Buffer.from('# a'))
+  const mirror = join(nextDir(), 'mirror')
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+
+  await backend.search('a')
+  const manifest = JSON.parse(readFileSync(join(mirror, '.dsh-mirror.json'), 'utf8'))
+  assert.ok(manifest.identity, '清单必须带身份')
+  assert.equal(manifest.identity, mirrorIdentityOf({ url: dav.url, username: 'tester' }))
+
+  // 别的工具/别的账号在这个目录里留下的文件：远端没有，也不许删
+  writeFileSync(join(mirror, '别人的笔记.md'), '# 别人的')
+  mkdirSync(join(mirror, '外来目录'), { recursive: true })
+  writeFileSync(join(mirror, '外来目录', 'x.md'), '# x')
+
+  await backend.refresh({ force: true })
+  assert.ok(existsSync(join(mirror, '别人的笔记.md')), '陌生文件必须保留')
+  assert.ok(existsSync(join(mirror, '外来目录', 'x.md')), '陌生目录里的文件必须保留')
+  assert.ok(existsSync(join(mirror, '笔记', 'a.md')), '远端仍在的文件不应被删')
+})
+
+test('远端删除：只删自己清单里记录过、且本次枚举完整的文件', async () => {
+  reset()
+  dav.files.set('keep.md', Buffer.from('# keep'))
+  dav.files.set('gone.md', Buffer.from('# gone'))
+  const mirror = join(nextDir(), 'mirror')
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+  await backend.refresh({ force: true })
+
+  dav.files.delete('gone.md')
+  await backend.refresh({ force: true })
+  assert.ok(!existsSync(join(mirror, 'gone.md')), '自己管理过、远端确已删除的文件要被清理')
+  assert.ok(existsSync(join(mirror, 'keep.md')))
+
+  // 枚举出错时不得删除任何东西
+  const backend2 = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }), { logger: () => {} })
+  await backend2.refresh({ force: true })
+  dav.files.delete('keep.md')
+  dav.state.failPropfind = 1
+  const result = await backend2.refresh({ force: true })
+  assert.equal(result.ok, false)
+  assert.ok(existsSync(join(backend2.mirror, 'keep.md')), '枚举失败时不得删除镜像文件')
+})
+
+test('身份不匹配：拒绝接管其它账号的镜像目录，原目录分毫不动', async () => {
+  reset()
+  dav.files.set('笔记.md', Buffer.from('# 新账号'))
+  const mirror = join(nextDir(), 'mirror')
+  mkdirSync(mirror, { recursive: true })
+  writeFileSync(join(mirror, '旧账号笔记.md'), '# 旧账号内容')
+  writeFileSync(
+    join(mirror, '.dsh-mirror.json'),
+    JSON.stringify({ identity: 'someone-else', url: 'https://other.example/dav', syncedAt: 1, files: {} }),
+  )
+
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+  await assert.rejects(
+    () => backend.search('旧账号'),
+    (error) => error.code === 'MIRROR_IDENTITY_MISMATCH',
+    '必须报身份不匹配，而不是把别人的缓存当自己的库',
+  )
+  assert.equal(readFileSync(join(mirror, '旧账号笔记.md'), 'utf8'), '# 旧账号内容')
+  assert.deepEqual(readdirSync(mirror).sort(), ['.dsh-mirror.json', '旧账号笔记.md'])
+})
+
+test('非空且无清单的显式缓存目录：拒绝接管，不下载也不删除', async () => {
+  reset()
+  dav.files.set('笔记.md', Buffer.from('# 远端'))
+  const mirror = join(nextDir(), 'mirror')
+  mkdirSync(mirror, { recursive: true })
+  writeFileSync(join(mirror, '来路不明.md'), '# 不知道谁放的')
+
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+  const getsBefore = dav.state.gets
+  await assert.rejects(
+    () => backend.search('远端'),
+    (error) => error.code === 'MIRROR_UNOWNED',
+  )
+  assert.deepEqual(readdirSync(mirror), ['来路不明.md'])
+  assert.equal(dav.state.gets, getsBefore, '拒绝接管时不应下载任何文件')
+})
+
+test('401/403：不再降级读缓存，直接报认证失败', async () => {
+  reset()
+  dav.files.set('私有.md', Buffer.from('# 只有登录能看'))
+  const mirror = join(nextDir(), 'mirror')
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+  await backend.search('登录')
+  assert.ok(existsSync(join(mirror, '私有.md')))
+
+  // 服务端开始拒绝：用错误的账号重建后端（同一镜像目录 = 同一身份），强制刷新
+  dav.state.requirePassword = 'not-the-password'
+  const stale = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+  await assert.rejects(
+    () => stale.search('登录'),
+    (error) => error.code === 'CLOUD_AUTH_FAILED',
+    '认证失败必须冒泡，不能拿旧镜像冒充新结果',
+  )
+  dav.state.requirePassword = ''
+})
