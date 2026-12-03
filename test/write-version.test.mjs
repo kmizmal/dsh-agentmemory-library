@@ -29,7 +29,7 @@ function backendFor(dav, mirror) {
         username: 'tester',
         password: 'secret',
         cacheDir: mirror,
-        refreshTtlMs: 0,
+        refreshTtlMs: 60_000,
         timeoutMs: 3000,
         retries: 0,
       },

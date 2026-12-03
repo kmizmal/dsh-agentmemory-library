@@ -47,6 +47,21 @@ test('符号链接到库外：检索不收录、读取被拒、列表跳过', ()
   assert.ok(!listed.some((entry) => entry.path.includes('外链')), '列表不该把外链当库内文件')
 })
 
+test('scoped list：目录符号链接指向库外 → 拒绝，连文件名都不给', () => {
+  const link = join(root, '外链目录')
+  try {
+    symlinkSync(outside, link, 'dir')
+  } catch {
+    return
+  }
+  // readdir 会跟着链接走，而子项的 lstat 看不出父链是链接 —— 所以必须在入口拒绝。
+  assert.throws(
+    () => listDir(root, '外链目录'),
+    (error) => error.code === 'SYMLINK_READ_REFUSED' || error.code === 'PATH_ESCAPES_LIBRARY',
+    '指向库外的目录链接必须拒绝，不能列出库外条目',
+  )
+})
+
 test('目录符号链接成环：遍历不会挂死，也不会重复收录', () => {
   try {
     symlinkSync(root, join(root, '主题', '回环'), 'dir')

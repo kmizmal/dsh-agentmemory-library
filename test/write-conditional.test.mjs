@@ -79,7 +79,7 @@ test('创建：必须发 If-None-Match:*，服务端 412 时按冲突处理而�
   assert.equal(dav.files.get('并发.md').toString(), '# 别人的版本')
 })
 
-test('覆盖：基于过期版本写入 → 412 冲突，远端原文保持', async () => {
+test('覆盖：本地正文已过期 → 在发出 PUT 之前就拒绝，远端新版本一个字都不动', async () => {
   reset()
   dav.files.set('文档.md', Buffer.from('# 第一版'))
   // TTL 拉长，模拟「读完之后、写之前」别人改了远端（否则每次调用都会先刷新）
@@ -88,7 +88,7 @@ test('覆盖：基于过期版本写入 → 412 冲突，远端原文保持', as
   const first = await backend.read('文档', { lines: '1' })
   assert.equal(first.totalLines, 1)
 
-  // 别人改了远端，但我们的清单还是旧 ETag
+  // 别人改了远端：正文与 ETag 都变了
   dav.files.set('文档.md', Buffer.from('# 第二版（别人写的）'))
 
   await assert.rejects(
@@ -96,8 +96,20 @@ test('覆盖：基于过期版本写入 → 412 冲突，远端原文保持', as
     (error) => error.code === 'CLOUD_WRITE_CONFLICT',
   )
   assert.equal(dav.files.get('文档.md').toString(), '# 第二版（别人写的）')
-  assert.ok(dav.state.putChecks.length >= 1)
-  assert.match(dav.state.putChecks.at(-1).ifMatch ?? '', /^"\d+-/, '覆盖写必须带上我们已知的那个版本号')
+  // 关键：靠「取一次远端正文 + 它自己带的 ETag」在本地拦下，而不是先 PUT 再吃 412。
+  // 旧实现只查 ETag 元数据，会把「旧正文 + 新 ETag」发上去 —— 条件写反而帮着覆盖新版本。
+  assert.equal(dav.state.putChecks.length, 0, '正文对不上时不允许发出 PUT')
+})
+
+test('覆盖：正文一致时带 If-Match，且版本号来自同一次 GET', async () => {
+  reset()
+  dav.files.set('同步.md', Buffer.from('# 原文'))
+  const backend = backendFor(dav, { refreshTtlMs: 60_000 })
+  await backend.refresh({ force: true })
+  await backend.write('同步.md', '# 改过', { mode: 'overwrite' })
+  assert.equal(dav.state.putChecks.length, 1)
+  assert.match(dav.state.putChecks[0].ifMatch ?? '', /^"\d+-/, '覆盖写必须带强 ETag')
+  assert.equal(dav.state.putChecks[0].ifNoneMatch, '')
 })
 
 test('服务端不提供 ETag：拒绝覆盖写（没有安全前提就不动远端）', async () => {

@@ -53,6 +53,9 @@ const reset = () => {
   dav.state.failPut = false
   dav.state.requirePassword = ''
   dav.state.renameOnOverwrite = false
+  dav.state.extraHrefs = []
+  dav.state.offline = false
+  dav.state.failPropfind = 0
 }
 
 test('身份派生：默认镜像目录按 URL+账号，换账号换目录，同账号稳定', () => {
@@ -124,6 +127,84 @@ test('远端删除：只删自己清单里记录过、且本次枚举完整的�
   const result = await backend2.refresh({ force: true })
   assert.equal(result.ok, false)
   assert.ok(existsSync(join(backend2.mirror, 'keep.md')), '枚举失败时不得删除镜像文件')
+})
+
+test('部分失败的 207（有条目非 2xx）→ 整轮同步失败，本地镜像一个都不删', async () => {
+  reset()
+  dav.files.set('保留.md', Buffer.from('# 保留'))
+  dav.files.set('待删.md', Buffer.from('# 待删'))
+  const mirror = join(nextDir(), 'mirror')
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+  await backend.refresh({ force: true })
+  assert.ok(existsSync(join(mirror, '待删.md')))
+
+  // 远端确实删了一个文件；同时服务端给了一个「部分失败」的 207（某条 404）。
+  // 这时清单是不可信的：既不能据此删除，也不能把缺失当成「远端已删」。
+  dav.files.delete('待删.md')
+  dav.state.extraHrefs = [{ href: `${new URL(dav.url).pathname}幽灵.md`, status: '404 Not Found' }]
+  // 刷新会失败（本轮不同步），但读接口仍可用「上次的镜像」——刻意不静默：结果带 stale + warning。
+  const result = await backend.refresh({ force: true })
+  assert.equal(result.ok, false)
+  assert.equal(result.error?.code, 'CLOUD_LIST_INCOMPLETE')
+  assert.ok(existsSync(join(mirror, '待删.md')), '清单不完整时不允许删除任何本地文件')
+  const read = await backend.read('待删', { lines: '1' })
+  assert.equal(read.stale, true, '降级必须显式告知，不能假装是最新内容')
+})
+
+test('旧清单没有身份信息：非空目录拒绝接管（不把上一版/别人的缓存当自己的库）', async () => {
+  reset()
+  dav.files.set('新库.md', Buffer.from('# 新'))
+  const mirror = join(nextDir(), 'mirror')
+  mkdirSync(mirror, { recursive: true })
+  writeFileSync(join(mirror, '别人的笔记.md'), '# 别人的')
+  // 0.3.0 之前的清单：有 files、有 url，就是没有 identity
+  writeFileSync(
+    join(mirror, '.dsh-mirror.json'),
+    JSON.stringify({ url: 'https://other.example/dav', syncedAt: 1, files: { '别人的笔记.md': { size: 4 } } }),
+  )
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+  await assert.rejects(
+    () => backend.search('别人的'),
+    (error) => error.code === 'MIRROR_IDENTITY_UNKNOWN',
+  )
+  assert.equal(readFileSync(join(mirror, '别人的笔记.md'), 'utf8'), '# 别人的')
+})
+
+test('清单损坏且目录非空：拒绝接管，后续不会被当成空目录覆盖/清理', async () => {
+  reset()
+  dav.files.set('新库.md', Buffer.from('# 新'))
+  const mirror = join(nextDir(), 'mirror')
+  mkdirSync(mirror, { recursive: true })
+  writeFileSync(join(mirror, '半截文件.md'), '# 半截')
+  writeFileSync(join(mirror, '.dsh-mirror.json'), '{"identity":"abc","files":{')
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }), { logger: () => {} })
+  await assert.rejects(
+    () => backend.search('半截'),
+    (error) => error.code === 'MIRROR_MANIFEST_CORRUPT',
+  )
+  assert.equal(readFileSync(join(mirror, '半截文件.md'), 'utf8'), '# 半截')
+})
+
+test('认证失败锁存：之后即使网络抖动，也不能退回上次的镜像', async () => {
+  reset()
+  dav.files.set('权限内.md', Buffer.from('# 权限内'))
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }), { logger: () => {} })
+  await backend.refresh({ force: true })
+  assert.ok(backend.synced)
+
+  dav.state.requirePassword = '另一个密码'
+  await assert.rejects(
+    () => backend.search('权限内'),
+    (error) => error.code === 'CLOUD_AUTH_FAILED',
+  )
+
+  // 401 之后换成网络故障：这条读取仍然必须失败，不能拿「上次有权限时」的副本回答
+  dav.state.requirePassword = ''
+  dav.state.offline = true
+  await assert.rejects(
+    () => backend.search('权限内'),
+    (error) => error.code !== undefined && error.code.startsWith('CLOUD_'),
+  )
 })
 
 test('身份不匹配：拒绝接管其它账号的镜像目录，原目录分毫不动', async () => {

@@ -391,8 +391,12 @@ tool call
 | `CLOUD_TLS_ERROR` | 证书校验失败 | 自签名证书才打开 `insecureTls` |
 | `CLOUD_SERVER_ERROR` / `CLOUD_RATE_LIMITED` | 5xx / 429 | 按 `retries` 指数退避重试；仍失败则报错 |
 | `CLOUD_LIBRARY_TOO_LARGE` | 远端文件数 > 20000 | 拒绝整库镜像（防止把巨型 DAV 拖垮） |
-| `CLOUD_WRITE_CONFLICT` | 条件写被回 412 | 别人先改了同一个文件：远端与镜像都保持原样，先 `library_read` 拿到新版本再决定（**不要盲目重试**） |
-| `CLOUD_WRITE_NO_VERSION` | 覆盖已存在文件但服务端不给 ETag | 没有"我基于哪个版本改"的前提，拒绝覆盖；换支持 ETag 的服务端，或先换文件名新建 |
+| `CLOUD_WRITE_CONFLICT` | 条件写被回 412，或写前 GET 发现远端正文已与基线不同 | 别人先改了同一个文件：远端与镜像都保持原样，先 `library_read` 拿到新版本再决定（**不要盲目重试**） |
+| `CLOUD_WRITE_NO_VERSION` | 覆盖已存在文件但服务端不给**强** ETag（含弱 ETag） | 没有"我基于哪个版本改"的前提，拒绝覆盖；换支持强 ETag 的服务端，或先换文件名新建 |
+| `CLOUD_LIST_INCOMPLETE` | PROPFIND 返回了非 2xx 的条目 / 缺 `<multistatus>` 根 | 远端枚举不完整，本轮**不同步也不删除**；读接口降级为上次镜像并标 `stale` |
+| `MIRROR_MANIFEST_CORRUPT` | 清单文件坏了但目录非空 | 无法证明这目录归我们管，拒绝接管（不覆盖、不清洗）；移走目录或换成空目录 |
+| `MIRROR_IDENTITY_UNKNOWN` | 清单是 0.3.0 之前的旧格式（无 `identity`）且目录非空 | 同上：不猜归属，换空目录重新同步 |
+| `CLOUD_CREDENTIAL_REBIND_REQUIRED` | 保存的密码属于另一个地址/账号 | 重新填一次密码；不会把旧密码用于新目标 |
 | `MIRROR_IDENTITY_MISMATCH` | 镜像清单的 `identity` 与当前 URL+账号不符 | 该目录是另一个账号/另一个库的缓存，分毫不动；换一个空目录或清空后重新同步 |
 | `MIRROR_UNOWNED` | 显式 `cacheDir` 非空但没有清单 | 无法证明这目录归我们管，拒绝接管（不下载也不删除）；换空目录即可 |
 | `CLOUD_WRITE_NOT_APPLIED` | PUT 成功但回读内容不一致 | 服务端把覆盖写另存成了新文件名（某些服务端缺删除权限时会这样，见下「云端服务端要求」）；镜像不会被改，先 `library_read` 确认再决定是否重试（**不要盲目重试 append**） |
@@ -401,7 +405,7 @@ tool call
 | `CLOUD_LIBRARY_TOO_DEEP` | 目录超过 12 层 | 拒绝用残缺清单覆盖镜像（否则深层文件会被当"远端已删"） |
 | `MIRROR_MASS_DELETE_GUARD` | 远端文件数骤降到 <20% | 不删本地镜像，只告警（防 URL 指错） |
 
-**读的降级（仅网络类失败）**：远端超时/拒连/连接重置，但镜像里已有内容 → 照常返回，带 `stale:true` 与 `warning`
+**读的降级（仅网络类失败）**：远端超时/拒连/连接重置，镜像里已有内容、**且该身份尚未出现过认证失败、且已完成过首次成功同步** → 照常返回，带 `stale:true` 与 `warning`
 （"这是上次同步的副本，最后同步时间 …"），并在 5–60 秒退避窗口内不重复撞超时。
 **镜像为空 + 连不上 → 直接报错**，绝不返回空结果（空结果会被误读成"库里没有"）。
 
@@ -491,17 +495,17 @@ HTTP 接口（`/api/agentmemory-library/*`）有两道闸：DSH 的信任栅栏
 
 | 编号 | 问题 | 现在怎么做 | 升级要注意 |
 | --- | --- | --- | --- |
-| G1 | 镜像清理按"磁盘上有什么"决定删什么，会删掉用户/别的工具放进镜像的文件 | 只删「上轮清单 ∩ 本机镜像」里登记过的文件；本轮任一文件失败就整轮不删 | 手工放进镜像的文件不再被清掉 |
-| G2 | 镜像按 URL 命名、401/403 仍降级读缓存 → 换账号会读到别人的缓存 | 默认目录按「URL+账号」哈希；清单记 `identity`；身份不符/无主目录拒绝接管；认证失败直接报错 | 默认镜像目录会换名，**首次升级重新下载一份**（旧目录保留不动） |
-| G3 | 写入不带版本前提，两个客户端后写覆盖先写 | 覆盖带 `If-Match`、创建带 `If-None-Match: *`；412 → `CLOUD_WRITE_CONFLICT`；无 ETag 不给覆盖 | 服务端需支持条件请求（copyparty/Nextcloud 支持）；不支持且已存在文件时会报 `CLOUD_WRITE_NO_VERSION` |
+| G1 | 镜像清理按"磁盘上有什么"决定删什么，会删掉用户/别的工具放进镜像的文件 | 只删「上轮清单 ∩ 本机镜像」里登记过的文件；本轮任一文件失败或枚举不完整（部分 207）就整轮不删 | 手工放进镜像的文件不再被清掉 |
+| G2 | 镜像按 URL 命名、401/403 仍降级读缓存 → 换账号会读到别人的缓存 | 默认目录按「URL+账号」哈希；清单记 `identity`；身份不符/无主目录拒绝接管；认证失败直接报错且**锁存**（后续网络错误也不退回旧镜像，直到该身份成功复验） | 默认镜像目录会换名，**首次升级重新下载一份**（旧目录保留不动） |
+| G3 | 写入不带版本前提，两个客户端后写覆盖先写 | 覆盖带 `If-Match`（ETag 来自**同一次 GET** 的正文）、创建带 `If-None-Match: *`；写前 GET 发现正文已变 → `CLOUD_WRITE_CONFLICT` 且不发 PUT；无强 ETag 不给覆盖；PUT 不自动重试 | 服务端需支持条件请求（copyparty/Nextcloud 支持）；不支持且已存在文件时会报 `CLOUD_WRITE_NO_VERSION` |
 | G4 | 检索/读取跟随符号链接，可读到库外文件 | 只读侧也做 `lstat`+`realpath`：软链不跟随、环不挂死 | 依赖软链组织库内文件的用法不再生效 |
-| G5 | 只比 URL 就复用密码，改账号会把旧密码发出去 | 地址**和**账号都相同才复用；否则要求重填（`CLOUD_CREDENTIAL_REBIND_REQUIRED`） | 换账号时要重新填密码 |
+| G5 | 只比 URL 就复用密码，改账号会把旧密码发出去 | 保存时：目标（地址+账号）变了又没有新密码，就在表单里拦下并清掉旧 `password`；运行时：`passwordFor` 记录密码属于哪个目标，不匹配就报 `CLOUD_CREDENTIAL_REBIND_REQUIRED`、后端拒绝建立 | 换账号/换地址时要重新填密码（这是有意的） |
 | G6 | 无 ETag 时按"字节数不同"判断变化，同长改动读不到 | 无 ETag 一律重下正文；`status` 里给 `freshness` 统计 | 无 ETag 的服务端流量会略增 |
 | G7 | CRLF 文档的 frontmatter 解析失败，摘要/标签丢失 | 解析前统一转 LF | 无 |
 | G8 | `titlesOnly` 的计数与 `matches` 取自全文 | 只统计 frontmatter 范围 | 计数会变小，与 `titlesOnly` 语义一致 |
 | G9 | MCP 的环境配置被归一化两次，`AGENTMEMORY_PUBLISH_SCRIPT` 被默认值顶掉 | 适配器移到 `lib/mcp-config.mjs`，只归一化一次 | 自定义发布脚本路径现在真的生效 |
 | G10 | Obsidian 目录 404 时页面显示「读取 ✓」 | 分开报「服务认证 ✓」与「目录可读 / 未确认」 | 结论更保守，不再把"认证过了"当成"目录能读" |
-| G11 | 原子写用临时文件替换，丢了原文件权限位 | 复制原 `mode`（默认 `0o600`）后再 rename | 组可读等共享权限得以保留 |
+| G11 | 原子写用临时文件替换，丢了原文件权限位 | 已有文件：复制原 `mode` 到临时文件再 rename；新文件：沿用 `writeFileSync` 的 umask 默认权限 | 你手动 `chmod` 过（如 `0640`/`0600`）的文件，之后经工具改写仍保持该权限 |
 
 `library_status` 的云端段新增 `identity` / `ownership` / `freshness`，`cacheDirSource` 的默认值文案
 由「按 URL 哈希」改为「按身份哈希」。

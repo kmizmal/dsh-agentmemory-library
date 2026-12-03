@@ -267,14 +267,17 @@ URL 拼接按段 `encodeURIComponent`；响应 href 统一相对**库根**解析
 manifest = <cacheDir>/.dsh-mirror.json
          // {identity, url, username, syncedAt, files:{rel:{etag,size,mtime}}}
 refresh():
-  assertOwnership()                     // 见下「镜像归属」
-  remote = walk()                       // Map<rel, {size, etag, mtime}>；枚举不完整就抛错
+  assertOwnership({fresh:true})         // 见下「镜像归属」；每轮重验，不缓存在构造期
+  remote = walk()                       // Map<rel, {size, etag, mtime}>
+                                        // 严格模式：任意条目非 2xx / 缺 <multistatus> 根
+                                        // → CLOUD_LIST_INCOMPLETE（整轮不同步、不删除）
   for rel in remote:
     本地缺失 / 有 etag 且变了 / 无 etag（判不了新鲜度）→ 下载
                                         // 并发 4，单文件失败只记 warning
   managed = 上轮清单里的 rel ∩ 本地存在的 rel
   远端没有的 managed 文件 → 删除，但必须同时满足：
-    本轮 failed 为空（枚举完整）          否则跳过删除并 warning
+    本轮 failed 为空（枚举完整）          否则跳过删除并 warning（skippedDeletes 计数）
+    身份已验明（ownership === 'managed'）否则根本不会走到删除
     远端 0 个文件但镜像非空 → 不删，warning MIRROR_REMOTE_EMPTY
     远端文件数 < 镜像的 20%（且镜像 ≥20 个） → 不删，warning MIRROR_MASS_DELETE_GUARD
   单文件 href 先过 resolveInside（防编码斜杠 `a%2F..%2F` 逃出镜像根）
@@ -285,18 +288,30 @@ refresh():
   默认镜像目录名就是这个 identity，所以我们只会认领**自己写过清单**的目录：
   - 清单 identity ≠ 当前身份 → `MIRROR_IDENTITY_MISMATCH`，原目录分毫不动；
   - 目录非空但没有清单 → `MIRROR_UNOWNED`（显式配的 cacheDir 可能是别人的，不能顺手接管再删）；
-  - 空目录 → 正常认领（`ownership: 'empty'`）；默认路径下非空且无清单 → `adopted`。
+  - 清单存在但没有 `identity`（0.3.0 之前的格式）且目录非空 → `MIRROR_IDENTITY_UNKNOWN`；
+  - 清单损坏（坏 JSON / 结构不对）且目录非空 → `MIRROR_MANIFEST_CORRUPT`；
+  - 空目录 → 正常认领（`ownership: 'empty'`）。
+  没有任何「就地把无主目录认下来」的分支：归属只能来自清单里的 identity。
   升级影响：旧版默认目录按 URL 哈希，新版按身份哈希 —— **会换到新目录重新下载一份**，
   旧目录保持原样（不删、不接管），确认无碍后可自行清理。
 - **清理只动自己登记过的文件**：删除循环只遍历「上轮清单 ∩ 本机镜像」，镜像里用户手工放的
   文件、别的工具写的文件一律不碰；并且**本轮有任一文件下载失败就整轮不删**（枚举残缺时
   「远端没有」可能只是没读到，不是删了）。
 - **认证类错误不降级（G2）**：401/403 说明凭据失效或无权 —— 此时镜像内容**不能**再当作当前
-  账号的库来读（换了账号后旧密码失效，读到的会是别人的缓存），因此直接报错；只有网络类
-  失败（超时/拒连/重置）才走 `stale` 降级。
-- **条件写（G3）**：覆盖写带 `If-Match: <上轮拿到的 ETag>`，创建带 `If-None-Match: *`。
-  服务端回 412 → `CLOUD_WRITE_CONFLICT`（别人先改了），镜像不动，请先 `library_read` 再决定；
-  服务端不提供 ETag 又已存在该文件 → `CLOUD_WRITE_NO_VERSION`，拒绝覆盖（没有安全前提就不动远端）。
+  账号的库来读（换了账号后旧密码失效，读到的会是别人的缓存），因此直接报错。
+  而且是**锁存**的：一旦该身份出现过 401/403，后续即使碰到的是网络错误也不退回旧镜像，
+  直到同一身份成功回过一次请求（`authFailed` 只在成功响应后清零）。
+  此外**首次成功同步之前**（`synced === false`）一律不给 `stale`：没有"上次的副本"可言。
+  只有网络类失败（超时/拒连/重置）才走 `stale` 降级。
+- **条件写（G3）**：版本号必须和正文**同源**。覆盖前先 `GET` 一次，拿到 `(正文, 强 ETag)`：
+  - 取回的正文与镜像基线不逐字节相同 → `CLOUD_WRITE_CONFLICT`，**不发 PUT**（远端已被改）；
+  - ETag 缺失或为弱 ETag（`W/`）→ `CLOUD_WRITE_NO_VERSION`，拒绝覆盖（比对正文挡不住
+    GET→PUT 之间的并发写，所以不当成"差不多安全"）；
+  - 否则用**这次 GET 的正文**算出新内容，带 `If-Match: <这次 GET 的 ETag>` 发送；
+  - 创建走 `If-None-Match: *`（已存在 → `FILE_EXISTS`）；412 → `CLOUD_WRITE_CONFLICT`。
+  PUT **不自动重试**：首发可能已经落地，重发会把 append 写两遍、也会把 412 误报成未应用。
+  仍然存在的窗口：服务端对条件写支持不完整时 GET→PUT 之间他端的改动无法被察觉 ——
+  这是协议层限制，`README` 的「云端服务端要求」已注明。
 - **TTL**：`refreshTtlMs` 内不联网；`0` = 每次工具调用都对账。
 - **失败退避**：一次失败后在 `max(5s, min(ttl, 60s))` 窗口内不再重试，避免每个工具调用都撞超时。
 - **写穿**：`PUT` 成功才写镜像；`PUT` 失败镜像不动（无"本地改了远端没有"的分叉）。
@@ -336,8 +351,8 @@ refresh():
 
 | 场景 | 行为 |
 | --- | --- |
-| 认证失败（401） | 不重试。有镜像 → 读降级（stale）；无镜像 → 报 `CLOUD_AUTH_FAILED`；写直接失败 |
-| 网络异常 | 有镜像 → 读降级 + 退避；无镜像 → 报错；写失败且镜像不变 |
+| 认证失败（401/403） | 不重试、**不降级**（有镜像也不给），且锁存到该身份成功复验为止 |
+| 网络异常 | 有镜像且已成功同步过 → 读降级 + 退避；否则报错；写失败且镜像不变 |
 | 目录 404 | 报 `CLOUD_NOT_FOUND`，提示 URL 要指到库目录 |
 | TLS 失败 | 报 `CLOUD_TLS_ERROR`，提示自签名才开 `insecureTls` |
 | 远端变空 | 不删镜像，`MIRROR_REMOTE_EMPTY` 警告 |

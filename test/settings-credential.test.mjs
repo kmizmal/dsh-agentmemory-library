@@ -13,7 +13,8 @@ import { Readable } from 'node:stream'
 import { after, before, test } from 'node:test'
 import { createApiHandler } from '../lib/api.mjs'
 import { BackendPool } from '../lib/backend.mjs'
-import { MODE_OBSIDIAN, inspectConfig } from '../lib/config.mjs'
+import { MODE_OBSIDIAN, inspectConfig, readConfig, resolveEffective } from '../lib/config.mjs'
+import { CloudBackend } from '../lib/cloud.mjs'
 import { startFakeDav } from './helpers/fake-dav.mjs'
 import { startFakeObsidian } from './fixtures/obsidian.mjs'
 
@@ -135,4 +136,57 @@ test('G10：目录 404 → 认证成功与目录可读分开报，不再显示�
     }
     await fx.close()
   }
+})
+
+test('G5：密码绑定过期（换了地址却没重填）→ 配置校验就报 STALE_BINDING', () => {
+  const raw = {
+    mode: 'cloud',
+    cloud: {
+      url: 'https://dav.new.example/library/',
+      username: 'alice',
+      password: 'old-secret',
+      // 这份密码是按旧地址保存的
+      passwordFor: { url: 'https://dav.old.example/library/', username: 'alice' },
+    },
+  }
+  const inspection = inspectConfig(readConfig(raw), { env: {}, legacy: null })
+  assert.equal(inspection.ok, false)
+  assert.ok(
+    inspection.errors.some((error) => error.field === 'cloud.password' && error.code === 'STALE_BINDING'),
+    JSON.stringify(inspection.errors),
+  )
+})
+
+test('G5：即使绕过校验，后端也拒绝把旧密码用于新目标', () => {
+  const raw = {
+    mode: 'cloud',
+    cloud: {
+      url: 'https://dav.new.example/library/',
+      username: 'alice',
+      password: 'old-secret',
+      passwordFor: { url: 'https://dav.old.example/library/', username: 'alice' },
+    },
+  }
+  const effective = resolveEffective(readConfig(raw), { env: {}, legacy: null })
+  assert.equal(effective.cloud.passwordStale, true)
+  assert.throws(
+    () => new CloudBackend(effective, { logger: () => {} }),
+    (error) => error.code === 'CLOUD_CREDENTIAL_REBIND_REQUIRED',
+  )
+})
+
+test('G5：绑定与目标一致（只差尾斜杠）不算过期', () => {
+  const raw = {
+    mode: 'cloud',
+    cloud: {
+      url: 'https://dav.same.example/library',
+      username: 'alice',
+      password: 'secret',
+      passwordFor: { url: 'https://dav.same.example/library/', username: 'alice' },
+      cacheDir: join(tmpdir(), `aml-bind-${Date.now()}`),
+    },
+  }
+  const inspection = inspectConfig(readConfig(raw), { env: {}, legacy: null })
+  assert.equal(inspection.ok, true, JSON.stringify(inspection.errors))
+  assert.equal(inspection.effective.cloud.passwordBinding, 'bound')
 })

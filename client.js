@@ -484,7 +484,13 @@
             if (!url) found.url = '云端模式必须填写 WebDAV 地址'
             else if (!/^https?:\/\//i.test(url)) found.url = '地址必须以 http:// 或 https:// 开头'
             if (!trimmed(current('username'))) found.username = '云端模式必须填写账号'
-            if (!current('password') && !passwordSet) found.password = '云端模式必须填写密码'
+            // 换了地址/账号就必须重填密码：旧密码属于旧目标，留着它等于把凭据发给新服务端。
+            var urlChanged = trimmed(current('url')) !== trimmed(cloudValue.url)
+            var userChanged = trimmed(current('username')) !== trimmed(cloudValue.username)
+            if (!current('password')) {
+              if (!passwordSet) found.password = '云端模式必须填写密码'
+              else if (urlChanged || userChanged) found.password = '换了地址/账号，请重新填写密码'
+            }
             var cacheDir = trimmed(current('cacheDir'))
             if (cacheDir && !isAbsolutePath(cacheDir)) found.cacheDir = '镜像目录必须是绝对路径'
             var ttl = intOr(current('ttl'), -1)
@@ -531,10 +537,21 @@
             }
           }
           var url = trimmed(current('url'))
-          if (url !== trimmed(cloudValue.url)) ops.push({ op: 'set', path: ['cloud', 'url'], value: url })
+          var urlChanged = url !== trimmed(cloudValue.url)
+          if (urlChanged) ops.push({ op: 'set', path: ['cloud', 'url'], value: url })
           var username = trimmed(current('username'))
-          if (username !== trimmed(cloudValue.username)) ops.push({ op: 'set', path: ['cloud', 'username'], value: username })
-          if (current('password')) ops.push({ op: 'set', path: ['cloud', 'password'], value: current('password') })
+          var userChanged = username !== trimmed(cloudValue.username)
+          if (userChanged) ops.push({ op: 'set', path: ['cloud', 'username'], value: username })
+          var typedPassword = current('password')
+          if (typedPassword) {
+            ops.push({ op: 'set', path: ['cloud', 'password'], value: typedPassword })
+            // 记住这份密码是给哪个目标填的：以后地址/账号再变，运行时就能判定它过期
+            ops.push({ op: 'set', path: ['cloud', 'passwordFor'], value: { url: url, username: username } })
+          } else if ((urlChanged || userChanged) && passwordSet) {
+            // 双保险：即使校验被绕过，也不让旧密码跟着新目标走下去
+            ops.push({ op: 'unset', path: ['cloud', 'password'] })
+            ops.push({ op: 'unset', path: ['cloud', 'passwordFor'] })
+          }
           var cacheDir = trimmed(current('cacheDir'))
           if (cacheDir !== trimmed(cloudValue.cacheDir)) ops.push({ op: 'set', path: ['cloud', 'cacheDir'], value: cacheDir })
           var ttl = intOr(current('ttl'), 60000)

@@ -179,8 +179,11 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
         rows.push(entryXml(rel, false, files.get(rel)))
       }
       for (const raw of state.extraHrefs) {
+        // 字符串 = 「只塞 href」；对象 = 可指定 status（模拟「部分失败的 207」）
+        const item = typeof raw === 'string' ? { href: raw, status: '' } : raw
+        const status = item.status ? `<D:status>HTTP/1.1 ${item.status}</D:status>` : ''
         rows.push(
-          `<D:response><D:href>${xmlEscape(raw)}</D:href><D:propstat><D:prop><D:getcontentlength>1</D:getcontentlength></D:prop></D:propstat></D:response>`,
+          `<D:response><D:href>${xmlEscape(item.href)}</D:href><D:propstat><D:prop><D:getcontentlength>1</D:getcontentlength></D:prop>${status}</D:propstat></D:response>`,
         )
       }
       const body = `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${rows.join('')}</D:multistatus>`
@@ -197,7 +200,12 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
         res.end()
         return
       }
-      res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' })
+      // 真实服务端 GET 会带 ETag；条件写要求「正文 + ETag 同源」，所以这里必须给。
+      // stripEtag / stripPutEtag 只影响「按需制造缺版本」的场景，别默认剥掉。
+      res.writeHead(200, {
+        'content-type': 'text/markdown; charset=utf-8',
+        ...(state.stripEtag ? {} : { etag: `"${buf.length}-${hash(buf)}"` }),
+      })
       res.end(buf)
       return
     }
