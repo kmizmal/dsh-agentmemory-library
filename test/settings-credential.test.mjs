@@ -13,7 +13,7 @@ import { Readable } from 'node:stream'
 import { after, before, test } from 'node:test'
 import { createApiHandler } from '../lib/api.mjs'
 import { BackendPool } from '../lib/backend.mjs'
-import { MODE_OBSIDIAN, inspectConfig, readConfig, resolveEffective } from '../lib/config.mjs'
+import { MODE_OBSIDIAN, inspectConfig, readConfig, resolveEffective, validateConfig } from '../lib/config.mjs'
 import { CloudBackend } from '../lib/cloud.mjs'
 import { startFakeDav } from './helpers/fake-dav.mjs'
 import { startFakeObsidian } from './fixtures/obsidian.mjs'
@@ -201,4 +201,16 @@ test('G5：旧配置里的密码没有绑定信息 → 配置层直接拒绝（�
     inspection.errors.some((error) => error.field === 'cloud.password' && error.code === 'PASSWORD_BINDING_UNKNOWN'),
     JSON.stringify(inspection.errors),
   )
+})
+
+test('地址里的连续斜杠直接拒绝：身份归一化会把 /dav/ 与 /dav// 当同一目标，请求却走另一个路径', () => {
+  const config = readConfig({
+    mode: 'cloud',
+    cloud: { url: 'https://dav.example.com/dav//', username: 'u', password: 'p' },
+  })
+  const result = validateConfig(config, { legacy: null, hasStoredPassword: true, env: {} })
+  assert.equal(result.ok, false)
+  const issue = result.errors.find((error) => error.code === 'AMBIGUOUS_PATH')
+  assert.ok(issue, JSON.stringify(result.errors))
+  assert.equal(issue.field, 'cloud.url')
 })

@@ -428,6 +428,12 @@ tool call
 | `_index.json` / `_索引.md`（索引生成物） | `INDEX_FILE_WRITE_REFUSED` |
 | 读/列举时目标是符号链接 | `SYMLINK_READ_REFUSED` |
 | 读/列举时 `realpath` 落在库根外 | `PATH_ESCAPES_LIBRARY` |
+| PROPFIND 清单不完整（片段/属性全失败/类型未知） | `CLOUD_LIST_INCOMPLETE` |
+| 镜像清单损坏、身份不符或无主 | `MIRROR_MANIFEST_CORRUPT` / `MIRROR_IDENTITY_MISMATCH` / `MIRROR_IDENTITY_UNKNOWN` / `MIRROR_UNOWNED` |
+| 现有文件不是 UTF-8（append/replace 会改写坏） | `FILE_NOT_UTF8` |
+| 密码没有绑定信息（旧配置） | `PASSWORD_BINDING_UNKNOWN` |
+| 密码绑定与当前地址/账号不一致 | `STALE_BINDING` |
+| 地址里有连续斜杠（目标歧义） | `AMBIGUOUS_PATH` |
 
 **只读侧同样校验**：`library_read` / `library_search` / `library_list` 对命中路径做 `lstat` +
 `realpath` 检查 —— 库里的符号链接不会被跟随（否则一个 `ln -s /etc` 就能把库外文件读出来），
@@ -499,7 +505,7 @@ HTTP 接口（`/api/agentmemory-library/*`）有两道闸：DSH 的信任栅栏
 | G1 | 镜像清理按"磁盘上有什么"决定删什么，会删掉用户/别的工具放进镜像的文件 | 只删「上轮清单 ∩ 本机镜像」里登记过的文件；本轮任一文件失败或枚举不完整（部分 207）就整轮不删 | 手工放进镜像的文件不再被清掉 |
 | G2 | 镜像按 URL 命名、401/403 仍降级读缓存 → 换账号会读到别人的缓存 | 默认目录按「URL+账号」哈希；清单记 `identity`；身份不符/无主目录拒绝接管；认证失败直接报错且**锁存**（后续网络错误也不退回旧镜像，直到该身份成功复验） | 默认镜像目录会换名，**首次升级重新下载一份**（旧目录保留不动） |
 | G3 | 写入不带版本前提，两个客户端后写覆盖先写 | 覆盖带 `If-Match`（ETag 来自**同一次 GET** 的正文）、创建带 `If-None-Match: *`；写前 GET 发现正文已变 → `CLOUD_WRITE_CONFLICT` 且不发 PUT；无强 ETag 不给覆盖；PUT 不自动重试 | 服务端需支持条件请求（copyparty/Nextcloud 支持）；不支持且已存在文件时会报 `CLOUD_WRITE_NO_VERSION` |
-| G4 | 检索/读取跟随符号链接，可读到库外文件 | 只读侧也做 `lstat`+`realpath`：软链不跟随、环不挂死 | 依赖软链组织库内文件的用法不再生效 |
+| G4 | 检索/读取跟随符号链接，可读到库外文件 | 遍历跳过链接项；**显式路径**拒绝末端链接、也拒绝任何解析到库根之外的祖先链接；库根本身可以是链接；环不挂死 | 显式读写「指向库内的链接」不再被跟随；遍历本来就不进链接 |
 | G5 | 只比 URL 就复用密码，改账号会把旧密码发出去 | 保存时：目标（地址+账号）变了又没有新密码，就在表单里拦下并清掉旧 `password`；配置层：密码必须带 `passwordFor`，缺失（旧配置）→ `PASSWORD_BINDING_UNKNOWN`，不一致 → `STALE_BINDING`；运行时再用 `CLOUD_CREDENTIAL_REBIND_REQUIRED` 兜底；MCP 环境变量三件套来自同一次启动快照，自动绑定 | **升级后第一次要重填一次密码**（或补 `passwordFor`）；换账号/换地址本来就要重填 |
 | G6 | 无 ETag 时按"字节数不同"判断变化，同长改动读不到 | 无 ETag 一律重下正文；`status` 里给 `freshness` 统计 | 无 ETag 的服务端流量会略增 |
 | G7 | CRLF 文档的 frontmatter 解析失败，摘要/标签丢失 | 解析前统一转 LF | 无 |

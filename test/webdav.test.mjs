@@ -37,16 +37,18 @@ test('parseMultistatus：带命名空间 / 无前缀 / 百分号编码 / collect
     </response>
   </d:multistatus>`
   const entries = parseMultistatus(xml, base)
+  // 目录自身那条现在也返回（self: true），list() 用它的存在判断响应是否只是片段。
   assert.deepEqual(
-    entries.map((e) => [e.rel, e.isDir]),
+    entries.filter((e) => !e.self).map((e) => [e.rel, e.isDir]),
     [
       ['主题', true],
       ['主题/a b.md', false],
     ],
   )
-  assert.equal(entries[1].size, 12)
-  assert.equal(entries[1].etag, '"e1"')
-  assert.ok(entries[1].mtime > 0)
+  const file = entries.find((e) => e.rel === '主题/a b.md')
+  assert.equal(file.size, 12)
+  assert.equal(file.etag, '"e1"')
+  assert.ok(file.mtime > 0)
 })
 
 test('parseMultistatus：库根之外的 href 被丢掉（防止把别人目录算进来）', () => {

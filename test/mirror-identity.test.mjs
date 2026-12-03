@@ -267,3 +267,40 @@ test('401/403：不再降级读缓存，直接报认证失败', async () => {
   )
   dav.state.requirePassword = ''
 })
+
+test('认证锁存：probe 的 401 也要锁；改对凭据后 force refresh 能恢复', async () => {
+  reset()
+  dav.files.set('库内.md', Buffer.from('# 库内'))
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }), { logger: () => {} })
+  await backend.refresh({ force: true })
+
+  dav.state.requirePassword = '另一个密码'
+  // probe() 是"体检"，失败时返回 {ok:false, code} 而不是抛 —— 但必须因此锁存。
+  const state = await backend.status({ probe: true })
+  assert.equal(state.probe?.ok, false)
+  assert.equal(state.probe?.code, 'CLOUD_AUTH_FAILED')
+  await assert.rejects(
+    () => backend.read('库内', { lines: '1' }),
+    (error) => error.code === 'CLOUD_AUTH_FAILED',
+  )
+
+  // 改对之后：force 是一次显式复验，不能被锁挡住（否则只能重启进程）
+  dav.state.requirePassword = ''
+  const refreshed = await backend.refresh({ force: true })
+  assert.equal(refreshed.ok, true)
+  const read = await backend.read('库内', { lines: '1' })
+  assert.match(read.content, /# 库内/)
+})
+
+test('非 UTF-8 的现有文件不许 append（重编码会把它写坏）', async () => {
+  reset()
+  dav.files.set('bin.md', Buffer.from([0xff, 0x0a]))
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }), { logger: () => {} })
+  await backend.refresh({ force: true })
+
+  await assert.rejects(
+    () => backend.write('bin.md', 'X', { mode: 'append' }),
+    (error) => error.code === 'FILE_NOT_UTF8',
+  )
+  assert.deepEqual([...dav.files.get('bin.md')], [0xff, 0x0a], '远端一个字节都不该变')
+})
