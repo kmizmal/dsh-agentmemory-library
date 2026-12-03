@@ -48,6 +48,12 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
     putChecks: [],
     /** 非空时要求这个密码（模拟轮换密码后旧凭据失效） */
     requirePassword: '',
+    /** 库根自身条目的状态行（模拟「207 但目录读不了」）：默认 200 OK */
+    rootStatus: '200 OK',
+    /** >0 时，PUT 成功后的下 N 次 GET 回 403（模拟「写进去了但读不回来」） */
+    failGetAfterPut: 0,
+    /** 内部：PUT 成功后待消费的 GET 失败次数 */
+    pendingGetFail: 0,
     lastAuth: null,
     requests: [],
   }
@@ -73,7 +79,7 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
       isDir ? '' : `<D:getcontentlength>${buf.length}</D:getcontentlength>`,
       isDir ? '' : '<D:getlastmodified>Wed, 12 Nov 2026 08:00:00 GMT</D:getlastmodified>',
       isDir || state.stripEtag ? '' : `<D:getetag>"${buf.length}-${hash(buf)}"</D:getetag>`,
-      '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>',
+      `</D:prop><D:status>HTTP/1.1 ${rel === '' ? state.rootStatus : '200 OK'}</D:status></D:propstat>`,
       '</D:response>',
     ]
       .filter(Boolean)
@@ -181,7 +187,9 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
       for (const raw of state.extraHrefs) {
         // 字符串 = 「只塞 href」；对象 = 可指定 status（模拟「部分失败的 207」）
         const item = typeof raw === 'string' ? { href: raw, status: '' } : raw
-        const status = item.status ? `<D:status>HTTP/1.1 ${item.status}</D:status>` : ''
+        // 真实服务端的 PROPFIND 每条响应都带 <status>（哪怕是 200）；不给会让
+        // 严格解析把它当"状态未知"整轮拒绝 —— 这些用例要的是别的错误。
+        const status = `<D:status>HTTP/1.1 ${item.status || '200 OK'}</D:status>`
         rows.push(
           `<D:response><D:href>${xmlEscape(item.href)}</D:href><D:propstat><D:prop><D:getcontentlength>1</D:getcontentlength></D:prop>${status}</D:propstat></D:response>`,
         )
@@ -194,6 +202,12 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
 
     if (method === 'GET') {
       state.gets += 1
+      if (state.pendingGetFail > 0) {
+        state.pendingGetFail -= 1
+        res.writeHead(403)
+        res.end()
+        return
+      }
       const buf = files.get(rel)
       if (!buf) {
         res.writeHead(404)
@@ -220,6 +234,10 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
       const ifMatch = String(req.headers['if-match'] ?? '')
       const ifNoneMatch = String(req.headers['if-none-match'] ?? '')
       state.putChecks.push({ ifMatch, ifNoneMatch })
+      if (state.failGetAfterPut > 0) {
+        state.pendingGetFail = state.failGetAfterPut
+        state.failGetAfterPut = 0
+      }
       // 条件写：真正的 WebDAV 服务端会这样判（412 = 前提不成立）
       const current = files.get(rel)
       if (ifNoneMatch === '*' && current) {

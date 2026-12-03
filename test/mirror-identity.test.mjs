@@ -304,3 +304,62 @@ test('非 UTF-8 的现有文件不许 append（重编码会把它写坏）', asy
   )
   assert.deepEqual([...dav.files.get('bin.md')], [0xff, 0x0a], '远端一个字节都不该变')
 })
+
+test('probe 收到 207 但库根条目是 403 → 不解锁（也不假装读到了）', async () => {
+  reset()
+  dav.files.set('库内.md', Buffer.from('# 库内'))
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }), { logger: () => {} })
+  await backend.refresh({ force: true })
+
+  dav.state.requirePassword = '另一个密码'
+  const denied = await backend.status({ probe: true })
+  assert.equal(denied.probe?.ok, false)
+
+  // 凭据改回来，但服务端只肯回「207 + 目录 403」：这不是"读到了"，不能解锁
+  dav.state.requirePassword = ''
+  dav.state.rootStatus = '403 Forbidden'
+  const partial = await backend.status({ probe: true })
+  assert.equal(partial.probe?.ok, false)
+  await assert.rejects(
+    () => backend.read('库内', { lines: '1' }),
+    (error) => error.code === 'CLOUD_AUTH_FAILED',
+  )
+
+  dav.state.rootStatus = '200 OK'
+  const ok = await backend.status({ probe: true })
+  assert.equal(ok.probe?.ok, true)
+})
+
+test('空远端不解锁：强刷出空清单后，旧镜像不再当可信缓存供应', async () => {
+  reset()
+  dav.files.set('私有笔记.md', Buffer.from('# 只该我看'))
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }), { logger: () => {} })
+  await backend.refresh({ force: true })
+
+  dav.state.requirePassword = '另一个密码'
+  await assert.rejects(() => backend.refresh({ force: true }), (error) => error.code === 'CLOUD_AUTH_FAILED')
+
+  // 凭据对了，但库看起来是空的（地址指错/服务端只回目录自身）
+  dav.state.requirePassword = ''
+  dav.files.clear()
+  const result = await backend.refresh({ force: true })
+  assert.equal(result.ok, true)
+  assert.ok(result.failed.some((item) => item.code === 'MIRROR_REMOTE_EMPTY'))
+  await assert.rejects(() => backend.read('私有笔记', { lines: '1' }))
+})
+
+test('PUT 已 2xx、回读 403 → CLOUD_WRITE_UNVERIFIED 并提示可能已写入', async () => {
+  reset()
+  dav.files.set('已存在.md', Buffer.from('old\n'))
+  const backend = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }), { logger: () => {} })
+  await backend.refresh({ force: true })
+
+  dav.state.failGetAfterPut = 1
+  await assert.rejects(
+    () => backend.write('已存在.md', 'new\n', { mode: 'replace' }),
+    (error) =>
+      error.code === 'CLOUD_WRITE_UNVERIFIED' &&
+      /PUT 已经拿到 2xx/.test(error.message) &&
+      /不要盲目重试/.test(error.message),
+  )
+})
