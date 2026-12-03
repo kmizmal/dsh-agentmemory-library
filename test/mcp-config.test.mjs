@@ -43,3 +43,21 @@ test('G9：defaultLimit / maxReadBytes 等数值键同样只归一化一次', ()
   const effective = resolveEffective(inspection.cfg, { env: {}, legacy: null })
   assert.equal(effective.defaultLimit, 25)
 })
+
+test('G5：环境变量里的密码原子绑定到同一份快照的地址/账号，配置立即可用', () => {
+  const raw = configFromEnv(
+    env({
+      AGENTMEMORY_MODE: 'cloud',
+      AGENTMEMORY_CLOUD_URL: 'https://dav.example.test/dav/library',
+      AGENTMEMORY_CLOUD_USERNAME: 'mcp-user',
+      AGENTMEMORY_CLOUD_PASSWORD: 'env-secret',
+    }),
+  )
+  assert.deepEqual(raw.cloud.passwordFor, {
+    url: 'https://dav.example.test/dav/library',
+    username: 'mcp-user',
+  })
+  const inspection = inspectConfig(raw, { legacy: null, env: {} })
+  assert.equal(inspection.ok, true, JSON.stringify(inspection.errors))
+  assert.equal(inspection.effective.cloud.passwordBinding, 'bound')
+})

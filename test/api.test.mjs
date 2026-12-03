@@ -296,7 +296,10 @@ test('test：云端模式真的连一次 WebDAV（成功 / 认证失败 / 目录
 })
 
 test('test：草稿里没带密码时沿用已保存的密码（同一目标）', async () => {
-  const raw = { mode: 'cloud', cloud: { url: dav.url, username: 'tester', password: 'secret' } }
+  const raw = {
+    mode: 'cloud',
+    cloud: { url: dav.url, username: 'tester', password: 'secret', passwordFor: { url: dav.url, username: 'tester' } },
+  }
   const h = makeApi(raw)
   const res = await h.call(
     fakeReq({
@@ -312,7 +315,14 @@ test('refresh：云端强制对账并返回统计；本地模式给一句人话'
   dav.files.set('a.md', Buffer.from('A'))
   const raw = {
     mode: 'cloud',
-    cloud: { url: dav.url, username: 'tester', password: 'secret', cacheDir: join(work, 'mirror-api'), refreshTtlMs: 0 },
+    cloud: {
+      url: dav.url,
+      username: 'tester',
+      password: 'secret',
+      passwordFor: { url: dav.url, username: 'tester' },
+      cacheDir: join(work, 'mirror-api'),
+      refreshTtlMs: 0,
+    },
   }
   const h = makeApi(raw)
   const res = await h.call(fakeReq({ method: 'POST', url: '/api/agentmemory-library/refresh', body: {} }))

@@ -96,7 +96,7 @@ test('G5：换了账号但没填新密码 → 拒绝试连，且零出站', asyn
 test('G5：同账号同地址不填密码 → 仍然复用已保存的密码', async () => {
   const call = makeApi({
     mode: 'cloud',
-    cloud: { url: dav.url, username: 'tester', password: 'secret' },
+    cloud: { url: dav.url, username: 'tester', password: 'secret', passwordFor: { url: dav.url, username: 'tester' } },
   })
   const res = await call('/test', { mode: 'cloud', cloud: { url: dav.url, username: 'tester' } })
   assert.equal(res.body.ok, true, JSON.stringify(res.body))
@@ -189,4 +189,16 @@ test('G5：绑定与目标一致（只差尾斜杠）不算过期', () => {
   const inspection = inspectConfig(readConfig(raw), { env: {}, legacy: null })
   assert.equal(inspection.ok, true, JSON.stringify(inspection.errors))
   assert.equal(inspection.effective.cloud.passwordBinding, 'bound')
+})
+
+test('G5：旧配置里的密码没有绑定信息 → 配置层直接拒绝（不猜它属于谁）', () => {
+  const inspection = inspectConfig(
+    { mode: 'cloud', cloud: { url: 'https://dav.a.example/library/', username: 'alice', password: 'legacy-secret' } },
+    { env: {}, legacy: null },
+  )
+  assert.equal(inspection.ok, false)
+  assert.ok(
+    inspection.errors.some((error) => error.field === 'cloud.password' && error.code === 'PASSWORD_BINDING_UNKNOWN'),
+    JSON.stringify(inspection.errors),
+  )
 })

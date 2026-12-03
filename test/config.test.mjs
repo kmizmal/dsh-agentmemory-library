@@ -134,19 +134,36 @@ test('validate：云端模式密码已保存时可以留空', () => {
 
 test('validate：WebDAV 地址协议与端口类型', () => {
   for (const url of ['ftp://dav/x', 'dav.example.com/x', 'https://']) {
-    const cfg = readConfig({ mode: 'cloud', cloud: { url, username: 'u', password: 'p' } })
+    const cfg = readConfig({ mode: 'cloud', cloud: { url, username: 'u', password: 'p', passwordFor: { url, username: 'u' } } })
     const result = validateConfig(cfg, { legacy: null })
     assert.equal(result.ok, false, url)
     assert.equal(result.errors[0].field, 'cloud.url')
   }
-  const ok = readConfig({ mode: 'cloud', cloud: { url: 'http://127.0.0.1:8080/dav/', username: 'u', password: 'p' } })
+  const ok = readConfig({
+    mode: 'cloud',
+    cloud: {
+      url: 'http://127.0.0.1:8080/dav/',
+      username: 'u',
+      password: 'p',
+      passwordFor: { url: 'http://127.0.0.1:8080/dav/', username: 'u' },
+    },
+  })
   assert.equal(validateConfig(ok, { legacy: null }).ok, true)
 })
 
 test('validate：数字范围与镜像目录必须是绝对路径', () => {
   const cfg = readConfig({
     mode: 'cloud',
-    cloud: { url: 'https://dav/x/', username: 'u', password: 'p', cacheDir: 'cache', refreshTtlMs: 9e9, timeoutMs: 10, retries: 9 },
+    cloud: {
+      url: 'https://dav/x/',
+      username: 'u',
+      password: 'p',
+      passwordFor: { url: 'https://dav/x/', username: 'u' },
+      cacheDir: 'cache',
+      refreshTtlMs: 9e9,
+      timeoutMs: 10,
+      retries: 9,
+    },
   })
   const result = validateConfig(cfg, { legacy: null })
   assert.equal(result.ok, false)
@@ -226,7 +243,10 @@ test('signatureOf：密码/地址/模式任一变化都会换后端', () => {
 
 test('inspectConfig：一次给出 cfg / 校验 / 生效值 / 密码是否已存', () => {
   const cloud = inspectConfig(
-    { mode: 'cloud', cloud: { url: 'https://dav/a/', username: 'u', password: 'p' } },
+    {
+      mode: 'cloud',
+      cloud: { url: 'https://dav/a/', username: 'u', password: 'p', passwordFor: { url: 'https://dav/a/', username: 'u' } },
+    },
     { legacy: null },
   )
   assert.equal(cloud.ok, true)

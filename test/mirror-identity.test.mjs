@@ -142,13 +142,17 @@ test('部分失败的 207（有条目非 2xx）→ 整轮同步失败，本地�
   // 这时清单是不可信的：既不能据此删除，也不能把缺失当成「远端已删」。
   dav.files.delete('待删.md')
   dav.state.extraHrefs = [{ href: `${new URL(dav.url).pathname}幽灵.md`, status: '404 Not Found' }]
-  // 刷新会失败（本轮不同步），但读接口仍可用「上次的镜像」——刻意不静默：结果带 stale + warning。
-  const result = await backend.refresh({ force: true })
-  assert.equal(result.ok, false)
-  assert.equal(result.error?.code, 'CLOUD_LIST_INCOMPLETE')
+  // 清单不完整不是「远端暂时连不上」：它意味着删除判据不可信，因此整个读取面直接报错，
+  // 不拿上一次的镜像当答案（否则"不删"保住了数据，却把过期内容当现状）。
+  await assert.rejects(
+    () => backend.refresh({ force: true }),
+    (error) => error.code === 'CLOUD_LIST_INCOMPLETE',
+  )
   assert.ok(existsSync(join(mirror, '待删.md')), '清单不完整时不允许删除任何本地文件')
-  const read = await backend.read('待删', { lines: '1' })
-  assert.equal(read.stale, true, '降级必须显式告知，不能假装是最新内容')
+  await assert.rejects(
+    () => backend.read('待删', { lines: '1' }),
+    (error) => error.code === 'CLOUD_LIST_INCOMPLETE',
+  )
 })
 
 test('旧清单没有身份信息：非空目录拒绝接管（不把上一版/别人的缓存当自己的库）', async () => {

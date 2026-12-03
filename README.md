@@ -397,6 +397,7 @@ tool call
 | `MIRROR_MANIFEST_CORRUPT` | 清单文件坏了但目录非空 | 无法证明这目录归我们管，拒绝接管（不覆盖、不清洗）；移走目录或换成空目录 |
 | `MIRROR_IDENTITY_UNKNOWN` | 清单是 0.3.0 之前的旧格式（无 `identity`）且目录非空 | 同上：不猜归属，换空目录重新同步 |
 | `CLOUD_CREDENTIAL_REBIND_REQUIRED` | 保存的密码属于另一个地址/账号 | 重新填一次密码；不会把旧密码用于新目标 |
+| `PASSWORD_BINDING_UNKNOWN`（`STALE_BINDING`） | 密码没有记录所属目标（旧配置）/ 记录的目标与当前不一致 | 设置页重填一次密码，或在配置里补 `"passwordFor": {"url": "...", "username": "..."}`；MCP 环境变量配置会自动绑定，无需处理 |
 | `MIRROR_IDENTITY_MISMATCH` | 镜像清单的 `identity` 与当前 URL+账号不符 | 该目录是另一个账号/另一个库的缓存，分毫不动；换一个空目录或清空后重新同步 |
 | `MIRROR_UNOWNED` | 显式 `cacheDir` 非空但没有清单 | 无法证明这目录归我们管，拒绝接管（不下载也不删除）；换空目录即可 |
 | `CLOUD_WRITE_NOT_APPLIED` | PUT 成功但回读内容不一致 | 服务端把覆盖写另存成了新文件名（某些服务端缺删除权限时会这样，见下「云端服务端要求」）；镜像不会被改，先 `library_read` 确认再决定是否重试（**不要盲目重试 append**） |
@@ -499,7 +500,7 @@ HTTP 接口（`/api/agentmemory-library/*`）有两道闸：DSH 的信任栅栏
 | G2 | 镜像按 URL 命名、401/403 仍降级读缓存 → 换账号会读到别人的缓存 | 默认目录按「URL+账号」哈希；清单记 `identity`；身份不符/无主目录拒绝接管；认证失败直接报错且**锁存**（后续网络错误也不退回旧镜像，直到该身份成功复验） | 默认镜像目录会换名，**首次升级重新下载一份**（旧目录保留不动） |
 | G3 | 写入不带版本前提，两个客户端后写覆盖先写 | 覆盖带 `If-Match`（ETag 来自**同一次 GET** 的正文）、创建带 `If-None-Match: *`；写前 GET 发现正文已变 → `CLOUD_WRITE_CONFLICT` 且不发 PUT；无强 ETag 不给覆盖；PUT 不自动重试 | 服务端需支持条件请求（copyparty/Nextcloud 支持）；不支持且已存在文件时会报 `CLOUD_WRITE_NO_VERSION` |
 | G4 | 检索/读取跟随符号链接，可读到库外文件 | 只读侧也做 `lstat`+`realpath`：软链不跟随、环不挂死 | 依赖软链组织库内文件的用法不再生效 |
-| G5 | 只比 URL 就复用密码，改账号会把旧密码发出去 | 保存时：目标（地址+账号）变了又没有新密码，就在表单里拦下并清掉旧 `password`；运行时：`passwordFor` 记录密码属于哪个目标，不匹配就报 `CLOUD_CREDENTIAL_REBIND_REQUIRED`、后端拒绝建立 | 换账号/换地址时要重新填密码（这是有意的） |
+| G5 | 只比 URL 就复用密码，改账号会把旧密码发出去 | 保存时：目标（地址+账号）变了又没有新密码，就在表单里拦下并清掉旧 `password`；配置层：密码必须带 `passwordFor`，缺失（旧配置）→ `PASSWORD_BINDING_UNKNOWN`，不一致 → `STALE_BINDING`；运行时再用 `CLOUD_CREDENTIAL_REBIND_REQUIRED` 兜底；MCP 环境变量三件套来自同一次启动快照，自动绑定 | **升级后第一次要重填一次密码**（或补 `passwordFor`）；换账号/换地址本来就要重填 |
 | G6 | 无 ETag 时按"字节数不同"判断变化，同长改动读不到 | 无 ETag 一律重下正文；`status` 里给 `freshness` 统计 | 无 ETag 的服务端流量会略增 |
 | G7 | CRLF 文档的 frontmatter 解析失败，摘要/标签丢失 | 解析前统一转 LF | 无 |
 | G8 | `titlesOnly` 的计数与 `matches` 取自全文 | 只统计 frontmatter 范围 | 计数会变小，与 `titlesOnly` 语义一致 |
