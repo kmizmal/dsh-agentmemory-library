@@ -119,3 +119,10 @@
 - **任务 5**：文档定稿（README / docs/MCP-COMPAT.md / docs/MCP-CONFIG.md；凭据扫描零命中）。`npm test` 198 测试 / 193 过 / 5 失败（全部为本文已记载的 Windows 既有 POSIX 路径断言基线，零新增）；`npm run check` ✓；`npm run test:mcp` ✓（只读 23 项断言，含 obsidian 两个子进程往返）。**真实环境只读探测与隔离创建实证未运行**：本会话启动环境无 `AGENTMEMORY_OBSIDIAN_TOKEN(_ORIGIN)`、127.0.0.1:27124 无服务监听；按约束不取历史令牌、不自动改配置。生产写白名单保持空（创建保持关闭，`OBSIDIAN_WRITE_NOT_VERIFIED`）。
 - **任务 6**：未实现。无可信审批链证据，按本节要求保持两入口更新拒绝（`OBSIDIAN_UPDATE_NOT_PERMITTED`）并在此报告原因；前两阶段验收不受影响。
 - **遗留**：`test/search.test.mjs` / `test/replace.test.mjs` / `test/paths.test.mjs` 三个旧测试的 `%TEMP%` 目录泄漏未修（本次已手工清零残留）；schemastery 侧 schema 形态需在有宿主的环境跑 `npm run test:host` 兜底验证。
+
+## 复验记录（2026-11-30）
+
+- 仓库历史已含前述实现（`master`/`origin/master` 复验起点 `c759750`）；本轮在独立工作树复验、补测试及修正协议，未启动子代理。
+- 实际对照 5.6.0：`file.path` 是原文；响应体内容版本是裸 token，PUT 响应加引号；其固定依赖 `markdown-patch` 2.1.0 的 token 只有 24 位。读版本先核对正文后归一化；原始路径逐字比对，拒绝替代路径。若将来实现更新，必须单独解决上游短版本碰撞；仅叠加工具 HMAC 或可信审批都不能强化服务器端前置条件。
+- 完善逐段校验（请求/配置/列举共用）、错误脱敏及状态身份/认证识别。补了宿主原生工具往返脚本；当前环境未设置 `DSH_HOST_MODULE_ROOT`，脚本在宿主入口检查退出 1，新增场景未执行。代码层回归：Windows Node 26.12.1 全套 202 项，197 过、同一批既有 5 项 POSIX 路径断言失败、0 跳过；`npm run check` / `npm run test:mcp` 通过（23 项 stdio 冒烟）。
+- 当前 Obsidian MCP 状态为 `OK` / `authenticated:true`（插件 5.6.0 / Obsidian 1.15.1），证书报 `ca-used-as-leaf` 建议重发。这只验证现有 MCP 连接；Node 后端专用 token/原点未注入，真实 REST 只读探测未执行。未变更用户配置、未对真实 vault 发写请求，生产创建白名单仍为空，更新仍拒绝。

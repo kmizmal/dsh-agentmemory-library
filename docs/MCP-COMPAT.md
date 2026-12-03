@@ -130,7 +130,9 @@ README「写入三阶段门槛」。**本版本未对真实 Obsidian 服务做�
 生产创建保持关闭（`OBSIDIAN_WRITE_NOT_VERIFIED`），协议逻辑经内存夹具测试，实际写能力待
 隔离真实服务的实证解锁。
 
-环境变量（与插件配置一一对应；令牌类**只**来自启动环境，不进任何输出）：
+环境变量（与插件配置一一对应，不进任何输出）。**本节针对 stdio MCP**：独立子进程没有 DSH
+凭据存储，令牌只能来自启动环境。DSH 原生工具同时支持在设置页「Obsidian Local REST API
+凭据」区保存凭据（写入宿主凭据存储，不回显）；环境凭据优先，二者不会跨来源混用：
 
 | 变量 | 说明 |
 |---|---|
@@ -139,7 +141,7 @@ README「写入三阶段门槛」。**本版本未对真实 Obsidian 服务做�
 | `AGENTMEMORY_OBSIDIAN_FOLDER` | vault 内非根子目录，如 `AgentMemory`（逐段校验） |
 | `AGENTMEMORY_OBSIDIAN_TIMEOUT_MS` | 1000–60000，默认 20000；约束**一次工具调用的整个网络操作** |
 | `AGENTMEMORY_OBSIDIAN_ACCESS` | `read`（默认）/ `create` / `update`；请求权限上限 ≠ 实际写能力 |
-| `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN` | **成对必填**；绑定原点与 URL 归一化后逐字相等，每次认证请求发送前精确核对 |
+| `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN` | stdio **成对必填**（DSH 原生可用设置页凭据替代，环境优先）；绑定原点与 URL 归一化后逐字相等，每次认证请求发送前精确核对 |
 | `AGENTMEMORY_OBSIDIAN_ALLOW_HTTP` | `=1` 才接受明文回环 HTTP（仅受信启动环境显式开启；HTTPS 严格校验、绝不降级） |
 | `AGENTMEMORY_OBSIDIAN_EXCLUSIVE_WRITE_SCOPE` | 阶段 2 的独占写声明，JSON `{"origin":…,"folder":…}`（origin 与 URL 相等、folder 等于或位于配置子目录之下） |
 
@@ -152,7 +154,11 @@ README「写入三阶段门槛」。**本版本未对真实 Obsidian 服务做�
 `PUBLISH_OBSIDIAN_UNSUPPORTED`；默认拒绝一切写（`OBSIDIAN_WRITE_FORBIDDEN`），写排队期间配置
 变化即取消（`OBSIDIAN_WRITE_CANCELLED`）。读取面：`library_read` 的逃逸路径（`../x`）经片段
 匹配最终 `FILE_NOT_FOUND`，`library_list` 的逃逸才报 `OBSIDIAN_BAD_PATH`（别写反）；精确 404
-落**库内**片段匹配，`AMBIGUOUS_PATH` 候选为库内相对路径。
+落**库内**片段匹配，`AMBIGUOUS_PATH` 候选为库内相对路径。5.6.0 的笔记 JSON 返回原始
+`path`，不对它再次 URL 解码。内容 `version` 是 SHA-256 的前 6 个十六进制字符，和响应
+JSON 表示的 HTTP `ETag` 不同；AgentMemory 核对它是否匹配正文，再将其转换为统一的内部
+版本。**上游只有 24 位内容标识，可能碰撞**。工具的 HMAC 仅绑定目标和上游版本，不会增强
+这个标识对不同正文的区分能力；它既不表示用户同意，也不是启用更新的充分条件。
 
 写路径闸门（顺序即错误码序列，任一闸拒绝即 **0 出站**）：退役/配置变化（`OBSIDIAN_WRITE_CANCELLED`）
 → 内容校验（`BAD_CONTENT`）→ 索引生成物拒绝（`INDEX_FILE_WRITE_REFUSED`）→ 路径校验

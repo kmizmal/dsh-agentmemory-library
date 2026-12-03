@@ -124,8 +124,10 @@ it('bundle 源码登记 Obsidian 第三模式与四个公开字段（静态接�
   }
   assert.ok(source.includes('必须是字面回环地址'), '前端校验：非法原点报字面回环')
   assert.ok(source.includes('必须是 vault 内相对子目录'), '前端校验：非法目录报 vault 内相对子目录')
-  // 令牌只来自启动环境 AGENTMEMORY_OBSIDIAN_TOKEN：bundle 里不允许出现令牌输入项
-  assert.equal(/id:\s*'(obsidianToken|token)'/.test(source), false, '不允许令牌输入项')
-  assert.ok(source.includes('本页不输入令牌'), '表单提示明确令牌边界')
+  // 普通字段区不允许出现令牌输入项；凭据必须走独立的密码输入
+  assert.equal(/id:\s*'(obsidianToken|token)'/.test(source), false, '普通字段不允许令牌输入项')
+  assert.ok(source.includes('Obsidian Local REST API 凭据'), '应有独立凭据区')
+  assert.ok(source.includes("type: 'password'"), 'API Key 必须是密码输入')
+  assert.ok(source.includes('更改这里不会重绑已保存的 API Key'), 'REST 原点提示不与绑定混用')
   assert.ok(source.includes('Obsidian 模式不跑本地 publish 脚本'), '状态卡应有 obsidian publish 不支持提示')
 })

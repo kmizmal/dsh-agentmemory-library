@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { BackendPool, createBackend } from '../lib/backend.mjs'
+import * as backendModule from '../lib/backend.mjs'
 import { MODE_OBSIDIAN, readConfig, resolveEffective, signatureOf } from '../lib/config.mjs'
 import { ObsidianBackend } from '../lib/obsidian.mjs'
 import { ALLOW_HTTP_ENV, EXCLUSIVE_SCOPE_ENV, TOKEN_ENV, TOKEN_ORIGIN_ENV } from '../lib/obsidian-config.mjs'
@@ -81,6 +82,48 @@ const stdFiles = () =>
 const makeFixture = (files = stdFiles()) => startFakeObsidian({ token: TOKEN, files })
 
 const putRequests = (fx) => fx.state.requests.filter((request) => request.method === 'PUT')
+
+test('page credential rotation changes the runtime client without changing ordinary config', async (t) => {
+  const fx = await makeFixture()
+  t.after(() => fx.close())
+  const effective = effectiveFor(fx.origin)
+  const pool = new BackendPool()
+  const env = { [ALLOW_HTTP_ENV]: '1' }
+  const oldPair = { token: 'expired-fixture-key', origin: fx.origin }
+  let pair = oldPair
+  const credentials = { readSettings: async () => pair }
+  const select = () => backendModule.resolveBackendSelection(effective, { credentials, env })
+  const oldSelection = await select()
+  const oldBackend = pool.get(effective, oldSelection.signature, oldSelection)
+  await assert.rejects(oldBackend.read('主题/a.md'), codeIs('OBSIDIAN_AUTH_FAILED'))
+
+  pair = { token: TOKEN, origin: fx.origin }
+  const rotated = await select()
+  const active = pool.get(effective, rotated.signature, rotated)
+  assert.notEqual(active, oldBackend)
+  assert.match((await active.read('主题/a.md')).content, /第一行内容/)
+  await assert.rejects(active.write('主题/new.md', 'never'), codeIs('OBSIDIAN_WRITE_FORBIDDEN'))
+  assert.equal(fx.state.putCount, 0)
+
+  pair = null
+  await assert.rejects(select(), codeIs('OBSIDIAN_TOKEN_MISSING'))
+})
+
+test('PUT checks backend retirement again after awaiting the credential guard', async (t) => {
+  const fx = await makeFixture()
+  t.after(() => fx.close())
+  const backend = unlockedBackend(fx)
+  await assert.rejects(
+    backend.write('主题/stale.md', 'must not write', {
+      beforeSend: async () => {
+        await Promise.resolve()
+        backend.retire()
+      },
+    }),
+    codeIs('OBSIDIAN_WRITE_CANCELLED'),
+  )
+  assert.equal(fx.state.putCount, 0)
+})
 
 test('writesFailClosed：read/无声明/声明指错/索引生成物 → 各自错误码，0 出站 0 PUT', async () => {
   const fx = await makeFixture()
