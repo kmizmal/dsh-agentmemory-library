@@ -34,3 +34,7 @@ test/vendor/react-runtime/node_modules/
 
 # 本机代码索引缓存
 .codegraph/
+
+# 本地隔离工作区与检索索引（不属于发布内容）
+.worktrees/
+.memsearch/
