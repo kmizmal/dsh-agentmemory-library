@@ -26,7 +26,7 @@ import { runPublish } from '../lib/publish.mjs'
 /** 协议版本：客户端请求的版本若在支持列表里就回声，否则用最新。 */
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05']
 const LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
-const SERVER_INFO = { name: 'agentmemory-library', version: '0.3.0' }
+const SERVER_INFO = { name: 'agentmemory-library', version: '0.3.1' }
 
 // G9：适配器移到 lib 侧（无副作用、可单测）。这里保留同名再导出，外部 import 不受影响。
 export { configFromEnv } from '../lib/mcp-config.mjs'

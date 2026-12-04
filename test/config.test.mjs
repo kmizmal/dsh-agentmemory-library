@@ -11,6 +11,7 @@ import {
   MODE_OBSIDIAN,
   MODES,
   inspectConfig,
+  passwordBindingState,
   readConfig,
   resolveEffective,
   signatureOf,
@@ -433,4 +434,34 @@ test('inspectConfig：obsidian 模式有效时不泄露令牌', () => {
   assert.equal(inspection.effective.obsidian.origin, 'https://127.0.0.1:27124')
   const blob = JSON.stringify(inspection)
   assert.ok(!blob.includes('sekrit-token-value'), 'inspectConfig 输出（cfg/effective）不得包含令牌')
+})
+
+test('密码绑定：可选对象缺省成 {} 时按「没有绑定」处理，不能误报成换了目标', () => {
+  const materialized = readConfig({
+    mode: MODE_CLOUD,
+    cloud: { url: 'http://127.0.0.1:3923/dav/', username: 'u', password: 'p', passwordFor: {} },
+  })
+  assert.equal(materialized.cloud.passwordFor, null, '没有 url 的绑定要归零，别留 {url:""}')
+  assert.equal(passwordBindingState(materialized.cloud), 'legacy', '没记地址是 legacy，不是 stale')
+
+  const codeOf = (cloud) => {
+    const inspection = inspectConfig({ mode: MODE_CLOUD, cloud }, { env: {}, legacy: null })
+    return inspection.ok ? 'ok' : inspection.errors[0]?.code
+  }
+  const base = { url: 'http://127.0.0.1:3923/dav/', username: 'u', password: 'p' }
+  assert.equal(
+    codeOf({ ...base, passwordFor: { url: 'http://127.0.0.1:3923/dav/', username: 'u' } }),
+    'ok',
+    '绑定一致应放行',
+  )
+  assert.equal(
+    codeOf({ ...base, passwordFor: { url: 'http://evil.example/dav/', username: 'u' } }),
+    'STALE_BINDING',
+    '换了地址要拦住',
+  )
+  assert.equal(
+    codeOf({ ...base, passwordFor: {} }),
+    'PASSWORD_BINDING_UNKNOWN',
+    '没有绑定要提示「不知属于谁」（fail closed），而不是含糊地报换了目标',
+  )
 })

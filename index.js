@@ -93,9 +93,11 @@ export const Config = z.object({
       .default('')
       .volatile()
       .description('云端模式：WebDAV 密码/应用密码，必填；只写不回显，已保存时留空表示不修改'),
+    // 注意：schemastery 没有 .optional()（那是 zod 的写法），可选对象用 .required(false)。
+    // 缺省时它会给出 {}（内部字段不带 default 时），readConfig 把"没有 url"当作无绑定。
     passwordFor: z
-      .object({ url: z.string().default(''), username: z.string().default('') })
-      .optional()
+      .object({ url: z.string(), username: z.string() })
+      .required(false)
       .volatile()
       .description('内部字段：password 是按哪个地址/账号填的（换目标后旧密码不再生效，需重填）'),
     cacheDir: z
