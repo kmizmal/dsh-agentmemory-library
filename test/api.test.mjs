@@ -223,6 +223,10 @@ test('Obsidian environment fields are projected while inactive, and omitted fiel
   assert.equal(view.body.environment, 'valid')
   assert.equal(view.body.writable, false)
   assert.equal(view.text.includes(token), false)
+  // 环境凭据生效时，Token 与它的绑定原点都只回「已配置」：原点也是凭据的一部分。
+  assert.equal(view.body.origin, null)
+  assert.equal(view.body.savedOrigin, null)
+  assert.equal(view.text.includes(fx.origin), false)
 
   const refused = await call('obsidian-credentials', { token: 'fixture-page-key', origin: fx.origin })
   assert.equal(refused.statusCode, 409)
@@ -236,6 +240,166 @@ test('Obsidian environment fields are projected while inactive, and omitted fiel
   assert.equal(probe.body.ok, true)
   assert.equal(probe.body.read, true)
   assert.equal(probe.text.includes(token), false)
+})
+
+test('status never echoes an environment URL that failed validation', async () => {
+  // 环境里的地址带 userinfo：宿主判它不合法，但绝不能连同密码原样回给设置页。
+  const env = { AGENTMEMORY_OBSIDIAN_URL: 'https://fixture-user:fixture-secret@127.0.0.1:27124' }
+  const raw = {
+    mode: 'local',
+    root: work,
+    obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 8000, access: 'read' },
+  }
+  const handler = createApiHandler({
+    ctx: { get: () => undefined },
+    env,
+    pool: new BackendPool({ logger: () => {} }),
+    logger: () => {},
+    readLegacy: () => null,
+    currentInspection: () => inspectionOf(raw, { env }),
+  })
+  const res = await credentialCall(handler, { method: 'GET', url: '/api/agentmemory-library/status' })
+  assert.deepEqual(res.body.config.obsidianEnvironment, { url: 'AGENTMEMORY_OBSIDIAN_URL' })
+  assert.equal(res.body.config.obsidian.url, '')
+  assert.equal(res.text.includes('fixture-secret'), false)
+  assert.equal(res.text.includes('fixture-user'), false)
+  // 页面自己的值不受影响：只有环境提供的字段被投影。
+  assert.deepEqual(res.body.config.obsidian, { url: '', folder: 'AgentMemory', timeoutMs: 8000, access: 'read' })
+})
+
+test('environment-provided address variants stay saveable and are projected normalized', async () => {
+  const raw = { mode: MODE_OBSIDIAN, obsidian: { url: 'https://127.0.0.1:1', folder: 'PageFolder', timeoutMs: 8000, access: 'read' } }
+  const cases = [
+    [{ AGENTMEMORY_OBSIDIAN_URL: 'https://127.0.0.1:27124' }, 'https://127.0.0.1:27124'],
+    [{ AGENTMEMORY_OBSIDIAN_URL: 'https://127.0.0.1:27124/' }, 'https://127.0.0.1:27124'],
+    [{ AGENTMEMORY_OBSIDIAN_URL: 'https://127.0.0.1' }, 'https://127.0.0.1:443'],
+    [{ AGENTMEMORY_OBSIDIAN_URL: 'HTTPS://127.0.0.1:27124' }, 'https://127.0.0.1:27124'],
+    [
+      { AGENTMEMORY_OBSIDIAN_URL: 'http://127.0.0.1:27124', AGENTMEMORY_OBSIDIAN_ALLOW_HTTP: '1' },
+      'http://127.0.0.1:27124',
+    ],
+  ]
+  for (const [env, expected] of cases) {
+    const handler = createApiHandler({
+      ctx: { get: () => undefined },
+      env,
+      pool: new BackendPool({ logger: () => {} }),
+      logger: () => {},
+      readLegacy: () => null,
+      currentInspection: () => inspectionOf(raw, { env }),
+    })
+    const status = await credentialCall(handler, { method: 'GET', url: '/api/agentmemory-library/status' })
+    assert.equal(status.body.config.obsidian.url, expected, JSON.stringify(env))
+    // 省略环境字段也能通过保存校验（宿主用环境值补齐）。
+    const checked = await credentialCall(handler, {
+      method: 'POST',
+      url: '/api/agentmemory-library/validate-obsidian',
+      headers: { 'content-type': 'application/json' },
+      body: { obsidian: { timeoutMs: 8000, access: 'read' } },
+    })
+    assert.equal(checked.statusCode, 200, JSON.stringify(env))
+    assert.equal(checked.body.ok, true, JSON.stringify(checked.body))
+  }
+})
+
+test('validate-obsidian refuses page values for environment-provided fields', async () => {
+  const env = { AGENTMEMORY_OBSIDIAN_URL: 'https://127.0.0.1:27124', AGENTMEMORY_OBSIDIAN_FOLDER: 'EnvFolder' }
+  const raw = { mode: MODE_OBSIDIAN, obsidian: { url: 'https://127.0.0.1:1', folder: 'PageFolder', timeoutMs: 8000, access: 'read' } }
+  const handler = createApiHandler({
+    ctx: { get: () => undefined },
+    env,
+    pool: new BackendPool({ logger: () => {} }),
+    logger: () => {},
+    readLegacy: () => null,
+    currentInspection: () => inspectionOf(raw, { env }),
+  })
+  const post = (body) =>
+    credentialCall(handler, {
+      method: 'POST',
+      url: '/api/agentmemory-library/validate-obsidian',
+      headers: { 'content-type': 'application/json' },
+      body,
+    })
+  const refused = await post({ obsidian: { url: 'https://127.0.0.1:27124', folder: 'PageFolder' } })
+  assert.equal(refused.statusCode, 400)
+  assert.equal(refused.body.code, 'OBSIDIAN_ENV_FIELD_SUBMITTED')
+  assert.deepEqual(refused.body.errors.map((error) => error.field).sort(), ['obsidian.folder', 'obsidian.url'])
+  assert.match(refused.body.errors[0].message, /AGENTMEMORY_OBSIDIAN_/)
+
+  const omitted = await post({ obsidian: { timeoutMs: 8000, access: 'read' } })
+  assert.equal(omitted.statusCode, 200)
+  assert.equal(omitted.body.ok, true)
+
+  const badShape = await post({ obsidian: 'junk' })
+  assert.equal(badShape.statusCode, 400)
+  assert.equal(badShape.body.code, 'BAD_BODY')
+})
+
+test('credential rebind guard uses the normalized mode', async () => {
+  const raw = {
+    mode: 'local',
+    root: work,
+    cloud: { url: dav.url, username: 'tester', password: 'secret', passwordFor: { url: dav.url, username: 'tester' } },
+  }
+  const handler = createApiHandler({
+    ctx: { get: () => undefined },
+    pool: new BackendPool({ logger: () => {} }),
+    logger: () => {},
+    readLegacy: () => null,
+    currentInspection: () => inspectionOf(raw),
+  })
+  const before = dav.state.requests.length
+  for (const mode of [' cloud ', ['cloud']]) {
+    const res = await credentialCall(handler, {
+      method: 'POST',
+      url: '/api/agentmemory-library/test',
+      headers: { 'content-type': 'application/json' },
+      body: { mode, cloud: { url: `${dav.origin}/other/`, username: 'other' } },
+    })
+    assert.equal(res.body.ok, false, JSON.stringify(mode))
+    assert.equal(res.body.code, 'CLOUD_CREDENTIAL_REBIND_REQUIRED', JSON.stringify(mode))
+    assert.equal(res.body.errors[0].field, 'cloud.password')
+  }
+  // readConfig 不做大小写折叠：'CLOUD' 根本不是合法模式，同样不许带着旧密码出站。
+  const unknown = await credentialCall(handler, {
+    method: 'POST',
+    url: '/api/agentmemory-library/test',
+    headers: { 'content-type': 'application/json' },
+    body: { mode: 'CLOUD ', cloud: { url: `${dav.origin}/other/`, username: 'other' } },
+  })
+  assert.equal(unknown.body.ok, false)
+  assert.equal(unknown.body.code, 'CONFIG_INVALID')
+  // 旧密码一步也不许出站。
+  assert.equal(dav.state.requests.length, before)
+})
+
+test('half-configured environment credentials are refused without leaking the origin', async () => {
+  const env = { AGENTMEMORY_OBSIDIAN_TOKEN: 'fixture-half-pair-key' }
+  let written = false
+  const credentials = createObsidianCredentials({ env, getStore: () => ({
+    readRecord: async () => null, describeRecord: async () => ({ writable: true }),
+    modifyRecord: async () => { written = true },
+  }) })
+  const handler = createApiHandler({
+    ctx: { get: () => ({ requestRejection: () => undefined }) },
+    env, credentials, pool: new BackendPool(), readLegacy: () => null,
+    currentInspection: () => inspectionOf({ mode: 'local', root: work }, { env }),
+  })
+  const call = (route, body) => credentialCall(handler, {
+    method: body ? 'POST' : 'GET', url: `/api/agentmemory-library/${route}`,
+    headers: { 'content-type': 'application/json' }, body,
+  })
+  const view = await call('obsidian-credentials')
+  assert.equal(view.body.environment, 'invalid')
+  assert.equal(view.body.writable, false)
+  assert.equal(view.body.origin, null)
+  assert.equal(view.body.savedOrigin, null)
+  assert.equal(view.text.includes('fixture-half-pair-key'), false)
+
+  const refused = await call('obsidian-credentials', { token: 'fixture-page-key', origin: 'https://127.0.0.1:27124' })
+  assert.equal(refused.statusCode, 409)
+  assert.equal(refused.body.code, 'OBSIDIAN_CREDENTIAL_ENV_OVERRIDE')
+  assert.equal(written, false)
 })
 
 test('async write guard cancels a rotated selection after consulting fresh configuration', async () => {

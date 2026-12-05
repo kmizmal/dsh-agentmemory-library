@@ -111,6 +111,13 @@
         }).then(function (res) {
           return res.json().then(
             function (data) {
+              // 非 2xx 一律当作失败：否则一次 4xx/5xx 里恰好带 ok:true 的响应会被当成校验通过。
+              if (!res.ok) {
+                var failed = data && typeof data === 'object' ? data : {}
+                failed.ok = false
+                if (!failed.code) failed.code = 'HTTP_' + res.status
+                return failed
+              }
               return data
             },
             function () {
@@ -125,15 +132,15 @@
         return typeof value === 'string' && (value.charAt(0) === '/' || /^[A-Za-z]:[\\/]/.test(value))
       }
       /**
-       * Obsidian REST 原点：只接受字面回环 https://127.0.0.1:<port> 或 https://[::1]:<port>。
-       * 与宿主侧同一套规则的即时反馈（宿主那份才是权威）；明文 HTTP 由启动环境单独开关，
-       * 表单一律要求 https。
+       * Obsidian REST 原点：与宿主侧 `normalizeObsidianOrigin` 同一套字面规则
+       * （端口可省、允许单个尾斜杠、明文 HTTP 是否可用由启动环境开关决定）。
+       * 这里只做即时反馈，宿主那份才是权威；环境变量提供的字段不做本地校验。
        */
       function isLoopbackOrigin(value) {
-        var match = /^https:\/\/(127\.0\.0\.1|\[::1\]):(\d{1,5})$/.exec(String(value || ''))
+        var match = /^(https?):\/\/(127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?(\/)?$/i.exec(trimmed(value))
         if (!match) return false
-        var port = Number(match[2])
-        return port >= 1 && port <= 65535
+        var port = match[3] === undefined ? (match[1].toLowerCase() === 'https' ? 443 : 80) : Number(match[3])
+        return Number.isInteger(port) && port >= 1 && port <= 65535
       }
       /** vault 内非根子目录相对路径：非空、不以 / 开头、无反斜杠、段不含 .. 且段首字符不是 .。 */
       function isValidVaultRelative(value) {
@@ -313,7 +320,7 @@
           h('p', { className: 'desc' }, '凭据单独保存，不写入普通设置，也不会自动试连。更换 Key 或绑定原点时需重新提交完整组合。'),
           metadata ? h('div', null,
             h('div', null, '当前来源：' + source + (metadata.origin ? ' · 生效绑定原点：' + metadata.origin : '')),
-            h('div', null, '页面凭据：' + (stored ? '已保存 · ' + metadata.savedOrigin : invalid ? '无效，需重新保存或移除' : metadata.settings === 'missing' ? '未保存' : '不可读取')),
+            h('div', null, '页面凭据：' + (stored ? '已保存' + (metadata.savedOrigin ? ' · ' + metadata.savedOrigin : '（当前不生效：环境变量优先）') : invalid ? '无效，需重新保存或移除' : metadata.settings === 'missing' ? '未保存' : '不可读取')),
           ) : null,
           metadata && metadata.environment === 'valid'
             ? note('info', 'API Key：已配置 · 来自环境变量（只读）；绑定原点同样来自环境变量。') : null,
@@ -429,6 +436,8 @@
         var passwordSet = Boolean(status && status.ok && status.config && status.config.cloud && status.config.cloud.passwordSet)
         // 环境变量提供的字段：显示生效值、设为只读，且绝不进保存/试连请求体。
         var statusConfig = (status && status.config) || {}
+        /** 宿主状态是否已取到：没取到就无法知道哪些字段由环境变量提供，此时绝不能提交 Obsidian 草稿。 */
+        var statusReady = Boolean(status && status.config)
         var environmentFields = statusConfig.obsidianEnvironment || {}
         var ENV_FIELD = { obsidianUrl: 'url', obsidianFolder: 'folder', obsidianTimeout: 'timeoutMs', obsidianAccess: 'access' }
         var SERVER_FIELD = { 'obsidian.url': 'obsidianUrl', 'obsidian.folder': 'obsidianFolder', 'obsidian.timeoutMs': 'obsidianTimeout', 'obsidian.access': 'obsidianAccess' }
@@ -439,12 +448,21 @@
           var value = statusConfig.obsidian ? statusConfig.obsidian[ENV_FIELD[key]] : undefined
           return value === undefined || value === null ? '' : value
         }
+        /**
+         * 页面可改的超时值：只认严格整数文本，其余原样交给宿主判定。
+         * 不能在这里四舍五入 —— 否则旧的非法值（abc / 1000.5）会被归一成同一个数，
+         * patch 变空、真正的坏值永远写不回去。
+         */
+        function obsidianTimeoutValue() {
+          var text = trimmed(current('obsidianTimeout'))
+          return /^\d+$/.test(text) ? Number(text) : text
+        }
         /** 只提交页面能改的字段；环境变量提供的字段由宿主按环境取值，不进请求体。 */
         function obsidianDraft() {
           var out = {}
           if (!environmentName('obsidianUrl')) out.url = trimmed(current('obsidianUrl'))
           if (!environmentName('obsidianFolder')) out.folder = trimmed(current('obsidianFolder'))
-          if (!environmentName('obsidianTimeout')) out.timeoutMs = intOr(current('obsidianTimeout'), 20000)
+          if (!environmentName('obsidianTimeout')) out.timeoutMs = obsidianTimeoutValue()
           if (!environmentName('obsidianAccess')) out.access = current('obsidianAccess') || 'read'
           return out
         }
@@ -530,15 +548,26 @@
           } else if (mode === 'obsidian') {
             // 普通 Obsidian 设置只校验四个公开字段；凭据走单独的操作。
             // 各模式的校验互不触发：local / cloud 的规则只在对应模式检查。
-            var obsUrl = trimmed(current('obsidianUrl'))
-            if (!obsUrl) found.obsidianUrl = 'Obsidian 模式必须填写 REST 原点'
-            else if (!isLoopbackOrigin(obsUrl)) found.obsidianUrl = '必须是字面回环地址'
-            var obsFolder = trimmed(current('obsidianFolder'))
-            if (!isValidVaultRelative(obsFolder)) found.obsidianFolder = '必须是 vault 内相对子目录'
-            var obsTimeout = intOr(current('obsidianTimeout'), -1)
-            if (obsTimeout < 1000 || obsTimeout > 60000) found.obsidianTimeout = '超时需在 1000–60000 毫秒之间'
-            var obsAccess = current('obsidianAccess')
-            if (obsAccess !== 'read' && obsAccess !== 'create' && obsAccess !== 'update') found.obsidianAccess = '权限只能是 read / create / update'
+            // 环境变量提供的字段由宿主按环境取值并判定，这里一律不校验（它们只读，校验也改不了）。
+            if (!environmentName('obsidianUrl')) {
+              var obsUrl = trimmed(current('obsidianUrl'))
+              if (!obsUrl) found.obsidianUrl = 'Obsidian 模式必须填写 REST 原点'
+              else if (!isLoopbackOrigin(obsUrl)) found.obsidianUrl = '必须是字面回环地址'
+            }
+            if (!environmentName('obsidianFolder')) {
+              var obsFolder = trimmed(current('obsidianFolder'))
+              if (!isValidVaultRelative(obsFolder)) found.obsidianFolder = '必须是 vault 内相对子目录'
+            }
+            if (!environmentName('obsidianTimeout')) {
+              var obsTimeout = obsidianTimeoutValue()
+              if (!Number.isInteger(obsTimeout) || obsTimeout < 1000 || obsTimeout > 60000) {
+                found.obsidianTimeout = '超时需为 1000–60000 之间的整数（毫秒）'
+              }
+            }
+            if (!environmentName('obsidianAccess')) {
+              var obsAccess = current('obsidianAccess')
+              if (obsAccess !== 'read' && obsAccess !== 'create' && obsAccess !== 'update') found.obsidianAccess = '权限只能是 read / create / update'
+            }
           } else {
             // 留空是合法的：宿主会按 AGENTMEMORY_ROOT → 旧配置 localRoot → 默认路径解析。
             // 这里只校验"填了就必须是绝对路径"，与 lib/config.mjs 的规则保持一致。
@@ -594,8 +623,11 @@
           if (!environmentName('obsidianUrl') && obsUrl !== trimmed(obsidianValue.url)) ops.push({ op: 'set', path: ['obsidian', 'url'], value: obsUrl })
           var obsFolder = trimmed(current('obsidianFolder'))
           if (!environmentName('obsidianFolder') && obsFolder !== trimmed(obsidianValue.folder)) ops.push({ op: 'set', path: ['obsidian', 'folder'], value: obsFolder })
-          var obsTimeout = intOr(current('obsidianTimeout'), 20000)
-          if (!environmentName('obsidianTimeout') && obsTimeout !== intOr(obsidianValue.timeoutMs, 20000)) ops.push({ op: 'set', path: ['obsidian', 'timeoutMs'], value: obsTimeout })
+          var obsTimeout = obsidianTimeoutValue()
+          var obsTimeoutSaved = trimmed(obsidianValue.timeoutMs === undefined ? 20000 : obsidianValue.timeoutMs)
+          if (!environmentName('obsidianTimeout') && String(obsTimeout) !== obsTimeoutSaved) {
+            ops.push({ op: 'set', path: ['obsidian', 'timeoutMs'], value: obsTimeout })
+          }
           var obsAccess = current('obsidianAccess') || 'read'
           if (!environmentName('obsidianAccess') && obsAccess !== (obsidianValue.access || 'read')) ops.push({ op: 'set', path: ['obsidian', 'access'], value: obsAccess })
           return ops
@@ -620,12 +652,18 @@
           setErrors({})
           setToast(null)
           var mode = current('mode')
+          if (mode === 'obsidian' && !statusReady) {
+            // 状态没取到时 environmentFields 是空的：此时提交会把被环境覆盖的字段写进休眠页面配置。
+            setPhase('failed')
+            setToast({ kind: 'bad', text: '还没取到宿主状态，无法确认哪些字段由环境变量提供；请稍候重试（未写入配置）' })
+            return
+          }
           // Obsidian 保存前先让宿主按同一套规则（含环境变量覆盖）校验一遍：
           // 环境变量提供的字段不出现在请求体里，宿主用环境值补齐后判定必填。
           var checked = mode === 'obsidian' ? jpost('/validate-obsidian', { obsidian: obsidianDraft() }) : Promise.resolve({ ok: true })
           checked
             .then(function (result) {
-              if (result && result.ok !== true) {
+              if (!result || result.ok !== true) {
                 var serverErrors = {}
                 var items = (result && result.errors) || []
                 for (var i = 0; i < items.length; i += 1) {
@@ -634,7 +672,17 @@
                 }
                 setErrors(serverErrors)
                 setPhase('failed')
-                setToast({ kind: 'bad', text: '还有必填项没填对，见输入框下方的提示' })
+                setToast(
+                  Object.keys(serverErrors).length
+                    ? { kind: 'bad', text: '还有必填项没填对，见输入框下方的提示' }
+                    : {
+                        kind: 'bad',
+                        text:
+                          '保存前校验未通过：' +
+                          String((result && (result.message || result.code)) || '宿主未返回校验结果') +
+                          '（未写入配置）',
+                      },
+                )
                 return null
               }
               return form.mutate(ops, state.revision)
@@ -687,6 +735,10 @@
             write: writeTest === true,
           }
           if (current('mode') === 'obsidian') {
+            if (!statusReady) {
+              setTest({ phase: 'failed', kind: 'bad', text: '还没取到宿主状态，无法确认哪些字段由环境变量提供；请稍候重试' })
+              return
+            }
             // Obsidian 只送四个公开字段，且永远不做 WebDAV 写探针。
             // Obsidian 只送页面能改的公开字段（环境变量提供的字段由宿主按环境取值），
             // 且永远不做 WebDAV 写探针。

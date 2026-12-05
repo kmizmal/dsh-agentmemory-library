@@ -303,6 +303,86 @@ it('Obsidian env-provided fields are read-only and never enter the settings patc
   assert.deepEqual(payload.obsidian, { folder: 'PageFolder' })
 })
 
+it('Obsidian refuses to submit while the host status has not arrived', async (t) => {
+  const { win, slots, formState, calls } = setup({ status: { ok: false, code: 'STATUS_FAILED', message: 'boom' } })
+  formState.value = {
+    mode: 'obsidian',
+    obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 8000, access: 'read' },
+  }
+  const root = createRoot(win.document.getElementById('root'))
+  t.after(() => act(async () => root.unmount()))
+  await act(async () => root.render(slots.components[0]()))
+  await flush()
+  await type(win, obsidianInputs(win).folder, 'Other')
+  await click(win, saveButton(win))
+  // 状态没取到 ⇒ 不知道哪些字段由环境变量提供：既不校验也不提交，免得把被覆盖的字段写进页面配置。
+  assert.equal(calls.mutate.length, 0)
+  assert.equal(calls.fetch.some((row) => row.path.endsWith('/validate-obsidian')), false)
+  assert.match(win.document.body.textContent, /还没取到宿主状态/)
+  await click(win, byText(win, '[data-aml-btn]', '测试连接'))
+  assert.equal(calls.fetch.some((row) => row.path.endsWith('/test')), false)
+})
+
+it('Obsidian stored non-integer timeout can be corrected', async (t) => {
+  const origin = 'https://127.0.0.1:27124'
+  const { win, slots, formState, calls } = setup({ status: OBSIDIAN_STATUS })
+  formState.value = { mode: 'obsidian', obsidian: { url: origin, folder: 'AgentMemory', timeoutMs: 1000.5, access: 'read' } }
+  const root = createRoot(win.document.getElementById('root'))
+  t.after(() => act(async () => root.unmount()))
+  await act(async () => root.render(slots.components[0]()))
+  await flush()
+  // 旧值不能被悄悄四舍五入成合法值：改了别的字段保存时，超时必须报错而不是被归一化掉。
+  await type(win, obsidianInputs(win).folder, 'Other')
+  await click(win, saveButton(win))
+  assert.equal(calls.mutate.length, 0)
+  assert.match(obsidianInputs(win).timeout.parentElement.textContent, /整数/)
+  await type(win, obsidianInputs(win).timeout, '15000')
+  await click(win, saveButton(win))
+  assert.equal(calls.mutate.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.mutate[0].ops)), [
+    { op: 'set', path: ['obsidian', 'folder'], value: 'Other' },
+    { op: 'set', path: ['obsidian', 'timeoutMs'], value: 15000 },
+  ])
+  assert.equal(formState.value.obsidian.timeoutMs, 15000)
+})
+
+it('Obsidian address forms accepted by the host are not blocked client-side', async (t) => {
+  // 页面值：允许单个尾斜杠（宿主 normalizeObsidianOrigin 接受）。
+  const page = setup({ status: OBSIDIAN_STATUS })
+  page.formState.value = {
+    mode: 'obsidian',
+    obsidian: { url: 'https://127.0.0.1:27124/', folder: 'AgentMemory', timeoutMs: 8000, access: 'read' },
+  }
+  const root = createRoot(page.win.document.getElementById('root'))
+  t.after(() => act(async () => root.unmount()))
+  await act(async () => root.render(page.slots.components[0]()))
+  await flush()
+  await click(page.win, byText(page.win, '[data-aml-btn]', '测试连接'))
+  const pagePayload = JSON.parse(page.calls.fetch.find((row) => row.path.endsWith('/test')).init.body)
+  assert.equal(pagePayload.obsidian.url, 'https://127.0.0.1:27124/')
+
+  // 环境值：端口可省（宿主归一化成 :443）。只读字段不做本地校验，也不进请求体。
+  const env = setup({
+    status: {
+      ...OBSIDIAN_STATUS,
+      config: {
+        ...OBSIDIAN_STATUS.config,
+        obsidian: { url: 'https://127.0.0.1:443', folder: 'AgentMemory', timeoutMs: 20000, access: 'read' },
+        obsidianEnvironment: { url: 'AGENTMEMORY_OBSIDIAN_URL' },
+      },
+    },
+  })
+  env.formState.value = { mode: 'obsidian', obsidian: { folder: 'AgentMemory' } }
+  const envRoot = createRoot(env.win.document.getElementById('root'))
+  t.after(() => act(async () => envRoot.unmount()))
+  await act(async () => envRoot.render(env.slots.components[0]()))
+  await flush()
+  assert.equal(obsidianInputs(env.win).url.readOnly, true)
+  await click(env.win, byText(env.win, '[data-aml-btn]', '测试连接'))
+  const envPayload = JSON.parse(env.calls.fetch.find((row) => row.path.endsWith('/test')).init.body)
+  assert.deepEqual(envPayload.obsidian, { folder: 'AgentMemory', timeoutMs: 20000, access: 'read' })
+})
+
 it('Obsidian credential UI distinguishes invalid environment and disabled storage', async (t) => {
   const { win, slots, formState } = setup({ credentialResponse: () => ({
     ok: true, source: null, environment: 'invalid', settings: 'unavailable', writable: false,
@@ -722,13 +802,17 @@ it('Obsidian 校验：非法 url / 非法 folder 报字段级错误；合法后�
   await click(win, byText(win, '[data-aml-btn]', '保存设置'))
   assert.match(win.document.body.textContent, /必须是 vault 内相对子目录/)
 
-  // 超时范围 1000–60000
+  // 超时范围 1000–60000，且必须是整数（500 越界；1000.5 越界且不能被四舍五入成合法值）
   await type(win, url, 'https://[::1]:27124')
   await type(win, folder, 'AgentMemory')
   await type(win, timeout, '500')
   await click(win, byText(win, '[data-aml-btn]', '保存设置'))
-  assert.match(win.document.body.textContent, /超时需在 1000–60000 毫秒之间/)
+  assert.match(win.document.body.textContent, /超时需为 1000–60000 之间的整数/)
   assert.equal(calls.mutate.length, 0, '校验没过就不能写配置')
+  await type(win, timeout, '1000.5')
+  await click(win, byText(win, '[data-aml-btn]', '保存设置'))
+  assert.match(win.document.body.textContent, /超时需为 1000–60000 之间的整数/)
+  assert.equal(calls.mutate.length, 0, '非整数超时不能被悄悄取整后放行')
 
   // 全部合法 + access 选 create → 保存成功，ops 是 obsidian.* 的 set
   await type(win, timeout, '30000')
