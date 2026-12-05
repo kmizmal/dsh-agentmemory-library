@@ -246,7 +246,7 @@
           var save = action === 'save'
           var clear = action === 'clear'
           var mutate = save || clear
-          if (mutate && (!metadata || metadata.writable !== true)) return
+          if (mutate && (!metadata || metadata.environment !== 'absent' || metadata.writable !== true)) return
           var data = null
           if (save) {
             data = { token: keyInput.current.value, origin: trimmed(originInput.current.value) }
@@ -297,7 +297,11 @@
           return function () { active.current = false }
         }, [])
 
-        var writable = Boolean(metadata && metadata.writable === true)
+        var environmentManaged = Boolean(metadata && metadata.environment !== 'absent')
+        // 只有「环境变量成对有效」才把页面凭据表单整个收起来（值由环境提供，页面无从改）；
+        // 环境不完整/无效时仍显示表单，但一律禁用——宿主同样拒绝写入，且不会回退到页面凭据。
+        var environmentValid = Boolean(metadata && metadata.environment === 'valid')
+        var writable = Boolean(metadata && !environmentManaged && metadata.writable === true)
         var stored = metadata && metadata.settings === 'stored'
         var invalid = metadata && metadata.settings === 'invalid'
         var source = metadata && (metadata.source === 'environment' ? '启动环境变量' : metadata.source === 'settings' ? '配置页' : '未配置')
@@ -311,22 +315,22 @@
             h('div', null, '当前来源：' + source + (metadata.origin ? ' · 生效绑定原点：' + metadata.origin : '')),
             h('div', null, '页面凭据：' + (stored ? '已保存 · ' + metadata.savedOrigin : invalid ? '无效，需重新保存或移除' : metadata.settings === 'missing' ? '未保存' : '不可读取')),
           ) : null,
-          metadata && metadata.environment === 'valid' && stored
-            ? note('warn', '环境变量正在覆盖配置页保存的凭据；修改页面凭据不会立即生效') : null,
+          metadata && metadata.environment === 'valid'
+            ? note('info', 'API Key：已配置 · 来自环境变量（只读）；绑定原点同样来自环境变量。') : null,
           metadata && metadata.environment === 'invalid'
             ? note('warn', '启动环境中的凭据不完整或无效；请成对修正或移除环境变量并重启，当前不会回退到配置页凭据。') : null,
-          metadata && !writable ? note('info', 'DSH 凭据存储不可用或不可写；仍可使用启动环境变量。') : null,
-          h('div', { 'data-aml-field': '' },
+          metadata && !environmentValid && !writable ? note('info', 'DSH 凭据存储不可用或不可写；仍可使用启动环境变量。') : null,
+          environmentValid ? null : h('div', { 'data-aml-field': '' },
             h('label', { htmlFor: 'aml-obsidian-api-key' }, 'API Key（不含 Bearer 前缀）'),
             h('input', { id: 'aml-obsidian-api-key', type: 'password', autoComplete: 'new-password', spellCheck: false, maxLength: 4096, disabled: busy || !writable, ref: keyInput }),
           ),
-          h('div', { 'data-aml-field': '' },
+          environmentValid ? null : h('div', { 'data-aml-field': '' },
             h('label', { htmlFor: 'aml-obsidian-bound-origin' }, '绑定原点（应与 REST 原点一致）'),
             h('input', { id: 'aml-obsidian-bound-origin', type: 'text', autoComplete: 'off', spellCheck: false, placeholder: 'https://127.0.0.1:27124', disabled: busy || !writable, ref: originInput }),
           ),
           h('div', { 'data-aml-row': '' },
-            h('button', { type: 'button', 'data-aml-btn': '', disabled: busy || !writable, onClick: function () { request('save') } }, stored ? '轮换凭据' : '保存凭据'),
-            h('button', { type: 'button', 'data-aml-btn': '', disabled: busy || !writable || !(stored || invalid), onClick: function () { request('clear') } }, '移除页面凭据'),
+            environmentValid ? null : h('button', { type: 'button', 'data-aml-btn': '', disabled: busy || !writable, onClick: function () { request('save') } }, stored ? '轮换凭据' : '保存凭据'),
+            environmentValid ? null : h('button', { type: 'button', 'data-aml-btn': '', disabled: busy || !writable || !(stored || invalid), onClick: function () { request('clear') } }, '移除页面凭据'),
             h('button', { type: 'button', 'data-aml-btn': '', disabled: busy, onClick: function () { request('view') } }, '重新读取凭据状态'),
           ),
           busy ? note('info', '正在处理凭据…') : null,
@@ -423,6 +427,27 @@
         var localValue = values.local || {}
         var obsidianValue = values.obsidian || {}
         var passwordSet = Boolean(status && status.ok && status.config && status.config.cloud && status.config.cloud.passwordSet)
+        // 环境变量提供的字段：显示生效值、设为只读，且绝不进保存/试连请求体。
+        var statusConfig = (status && status.config) || {}
+        var environmentFields = statusConfig.obsidianEnvironment || {}
+        var ENV_FIELD = { obsidianUrl: 'url', obsidianFolder: 'folder', obsidianTimeout: 'timeoutMs', obsidianAccess: 'access' }
+        var SERVER_FIELD = { 'obsidian.url': 'obsidianUrl', 'obsidian.folder': 'obsidianFolder', 'obsidian.timeoutMs': 'obsidianTimeout', 'obsidian.access': 'obsidianAccess' }
+        function environmentName(key) {
+          return ENV_FIELD[key] ? environmentFields[ENV_FIELD[key]] : undefined
+        }
+        function effectiveObsidian(key) {
+          var value = statusConfig.obsidian ? statusConfig.obsidian[ENV_FIELD[key]] : undefined
+          return value === undefined || value === null ? '' : value
+        }
+        /** 只提交页面能改的字段；环境变量提供的字段由宿主按环境取值，不进请求体。 */
+        function obsidianDraft() {
+          var out = {}
+          if (!environmentName('obsidianUrl')) out.url = trimmed(current('obsidianUrl'))
+          if (!environmentName('obsidianFolder')) out.folder = trimmed(current('obsidianFolder'))
+          if (!environmentName('obsidianTimeout')) out.timeoutMs = intOr(current('obsidianTimeout'), 20000)
+          if (!environmentName('obsidianAccess')) out.access = current('obsidianAccess') || 'read'
+          return out
+        }
 
         function current(key) {
           if (draft && Object.prototype.hasOwnProperty.call(draft, key)) return draft[key]
@@ -449,19 +474,22 @@
             case 'insecureTls':
               return cloudValue.insecureTls === true
             case 'obsidianUrl':
-              return obsidianValue.url || ''
+              return environmentName('obsidianUrl') ? effectiveObsidian('obsidianUrl') : obsidianValue.url || ''
             case 'obsidianFolder':
-              return obsidianValue.folder || ''
+              return environmentName('obsidianFolder') ? effectiveObsidian('obsidianFolder') : obsidianValue.folder || ''
             case 'obsidianTimeout':
+              if (environmentName('obsidianTimeout')) return effectiveObsidian('obsidianTimeout')
               return obsidianValue.timeoutMs === undefined ? 20000 : obsidianValue.timeoutMs
             case 'obsidianAccess':
-              return obsidianValue.access || 'read'
+              return environmentName('obsidianAccess') ? effectiveObsidian('obsidianAccess') : obsidianValue.access || 'read'
             default:
               return ''
           }
         }
 
         function edit(key, value) {
+          // 环境变量提供的字段只读：即使事件绕过 readOnly 传进来也不写草稿。
+          if (environmentName(key)) return
           var next = {}
           var base = draft || {}
           for (var k in base) if (Object.prototype.hasOwnProperty.call(base, k)) next[k] = base[k]
@@ -563,13 +591,13 @@
           var insecure = current('insecureTls') === true
           if (insecure !== (cloudValue.insecureTls === true)) ops.push({ op: 'set', path: ['cloud', 'insecureTls'], value: insecure })
           var obsUrl = trimmed(current('obsidianUrl'))
-          if (obsUrl !== trimmed(obsidianValue.url)) ops.push({ op: 'set', path: ['obsidian', 'url'], value: obsUrl })
+          if (!environmentName('obsidianUrl') && obsUrl !== trimmed(obsidianValue.url)) ops.push({ op: 'set', path: ['obsidian', 'url'], value: obsUrl })
           var obsFolder = trimmed(current('obsidianFolder'))
-          if (obsFolder !== trimmed(obsidianValue.folder)) ops.push({ op: 'set', path: ['obsidian', 'folder'], value: obsFolder })
+          if (!environmentName('obsidianFolder') && obsFolder !== trimmed(obsidianValue.folder)) ops.push({ op: 'set', path: ['obsidian', 'folder'], value: obsFolder })
           var obsTimeout = intOr(current('obsidianTimeout'), 20000)
-          if (obsTimeout !== intOr(obsidianValue.timeoutMs, 20000)) ops.push({ op: 'set', path: ['obsidian', 'timeoutMs'], value: obsTimeout })
+          if (!environmentName('obsidianTimeout') && obsTimeout !== intOr(obsidianValue.timeoutMs, 20000)) ops.push({ op: 'set', path: ['obsidian', 'timeoutMs'], value: obsTimeout })
           var obsAccess = current('obsidianAccess') || 'read'
-          if (obsAccess !== (obsidianValue.access || 'read')) ops.push({ op: 'set', path: ['obsidian', 'access'], value: obsAccess })
+          if (!environmentName('obsidianAccess') && obsAccess !== (obsidianValue.access || 'read')) ops.push({ op: 'set', path: ['obsidian', 'access'], value: obsAccess })
           return ops
         }
 
@@ -592,9 +620,27 @@
           setErrors({})
           setToast(null)
           var mode = current('mode')
-          form
-            .mutate(ops, state.revision)
+          // Obsidian 保存前先让宿主按同一套规则（含环境变量覆盖）校验一遍：
+          // 环境变量提供的字段不出现在请求体里，宿主用环境值补齐后判定必填。
+          var checked = mode === 'obsidian' ? jpost('/validate-obsidian', { obsidian: obsidianDraft() }) : Promise.resolve({ ok: true })
+          checked
+            .then(function (result) {
+              if (result && result.ok !== true) {
+                var serverErrors = {}
+                var items = (result && result.errors) || []
+                for (var i = 0; i < items.length; i += 1) {
+                  var key = SERVER_FIELD[items[i] && items[i].field]
+                  if (key && !serverErrors[key]) serverErrors[key] = items[i].message
+                }
+                setErrors(serverErrors)
+                setPhase('failed')
+                setToast({ kind: 'bad', text: '还有必填项没填对，见输入框下方的提示' })
+                return null
+              }
+              return form.mutate(ops, state.revision)
+            })
             .then(function (accepted) {
+              if (accepted === null) return
               if (!accepted) {
                 setPhase('failed')
                 setToast({ kind: 'bad', text: '保存失败：宿主拒绝了这次写入（设置可能在别处被改过，请重试）' })
@@ -642,12 +688,9 @@
           }
           if (current('mode') === 'obsidian') {
             // Obsidian 只送四个公开字段，且永远不做 WebDAV 写探针。
-            payload.obsidian = {
-              url: trimmed(current('obsidianUrl')),
-              folder: trimmed(current('obsidianFolder')),
-              timeoutMs: intOr(current('obsidianTimeout'), 20000),
-              access: current('obsidianAccess') || 'read',
-            }
+            // Obsidian 只送页面能改的公开字段（环境变量提供的字段由宿主按环境取值），
+            // 且永远不做 WebDAV 写探针。
+            payload.obsidian = obsidianDraft()
             payload.write = false
           }
           jpost('/test', payload)
@@ -789,6 +832,8 @@
         var dirtyKeys = []
         for (var fi = 0; fi < EDITABLE_FIELDS.length; fi += 1) {
           var fieldKey = EDITABLE_FIELDS[fi].key
+          // 环境变量提供的字段页面改不了，也不参与「有改动」判定（否则永远灰不下去）。
+          if (environmentName(fieldKey)) continue
           if (currentValue(fieldKey) !== baseline[fieldKey]) dirtyKeys.push(fieldKey)
         }
         var dirty = dirtyKeys.length > 0
@@ -868,6 +913,8 @@
                   required: true,
                   value: current('obsidianUrl'),
                   placeholder: 'https://127.0.0.1:27124',
+                  readOnly: Boolean(environmentName('obsidianUrl')),
+                  envName: environmentName('obsidianUrl'),
                   hint: 'Obsidian Local REST API 的 REST 原点（不是 /mcp/）。更改这里不会重绑已保存的 API Key。',
                   error: errors.obsidianUrl,
                   onChange: function (v) { edit('obsidianUrl', v) },
@@ -878,6 +925,8 @@
                   required: true,
                   value: current('obsidianFolder'),
                   placeholder: 'AgentMemory',
+                  readOnly: Boolean(environmentName('obsidianFolder')),
+                  envName: environmentName('obsidianFolder'),
                   hint: 'vault 内已存在的非根子目录（相对路径，如 AgentMemory）；不会自动创建目录。',
                   error: errors.obsidianFolder,
                   onChange: function (v) { edit('obsidianFolder', v) },
@@ -890,6 +939,8 @@
                     label: '请求超时（毫秒）',
                     type: 'number',
                     value: current('obsidianTimeout'),
+                    readOnly: Boolean(environmentName('obsidianTimeout')),
+                    envName: environmentName('obsidianTimeout'),
                     hint: '1000–60000，约束一次工具调用的整个网络操作',
                     error: errors.obsidianTimeout,
                     onChange: function (v) { edit('obsidianTimeout', v) },
@@ -898,6 +949,8 @@
                     id: 'obsidianAccess',
                     label: '请求权限上限',
                     value: current('obsidianAccess'),
+                    readOnly: Boolean(environmentName('obsidianAccess')),
+                    envName: environmentName('obsidianAccess'),
                     options: [
                       { value: 'read', label: 'read（只读）' },
                       { value: 'create', label: 'create（允许创建）' },
@@ -1155,11 +1208,13 @@
 
       /** 一个带标签/提示/错误行的输入框（传 options 时渲染成 <select> 三选一）。 */
       function field(props) {
+        var readOnly = props.readOnly === true
         var input = props.options
           ? h(
               'select',
               {
                 value: props.value === undefined || props.value === null ? '' : String(props.value),
+                disabled: readOnly,
                 onChange: function (event) {
                   props.onChange(event.target.value)
                 },
@@ -1172,6 +1227,7 @@
               type: props.type || 'text',
               value: props.value === undefined || props.value === null ? '' : String(props.value),
               placeholder: props.placeholder || '',
+              readOnly: readOnly,
               onChange: function (event) {
                 props.onChange(event.target.value)
               },
@@ -1181,6 +1237,7 @@
           { 'data-aml-field': '', key: props.id },
           h('label', null, props.label, props.required ? h('span', { style: { color: 'var(--dsw-alias-state-warn-primary,#ff8a80)' } }, ' *') : null),
           input,
+          props.envName ? h('small', { 'data-env': '1' }, '来自环境变量（' + props.envName + '），只读') : null,
           props.error ? h('small', { 'data-err': '1', role: 'alert' }, props.error) : null,
           props.hint && !props.error ? h('small', null, props.hint) : null,
         )

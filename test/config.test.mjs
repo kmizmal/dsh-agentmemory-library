@@ -356,6 +356,38 @@ test('validateConfig：obsidian 分支错误映射（REQUIRED/BAD_URL/BAD_PATH/B
   assert.equal(validateConfig(ok, { legacy: null, env }).ok, true)
 })
 
+test('Obsidian nonempty environment values override individual fields, not the saved config', () => {
+  const raw = { mode: MODE_OBSIDIAN, obsidian: { folder: 'PageFolder', timeoutMs: 9000, access: 'create' } }
+  const env = {
+    AGENTMEMORY_OBSIDIAN_URL: ' https://127.0.0.1:27124 ',
+    AGENTMEMORY_OBSIDIAN_FOLDER: '  ',
+    AGENTMEMORY_OBSIDIAN_TIMEOUT_MS: '15000',
+    AGENTMEMORY_OBSIDIAN_ACCESS: '',
+  }
+  const result = inspectConfig(raw, { env, legacy: null })
+  assert.equal(result.ok, true)
+  assert.equal(result.cfg.obsidian.url, '')
+  assert.equal(result.cfg.obsidian.timeoutMs, 9000)
+  assert.deepEqual(result.effective.obsidian, {
+    url: 'https://127.0.0.1:27124', origin: 'https://127.0.0.1:27124', folder: 'PageFolder',
+    folderSegments: ['PageFolder'], timeoutMs: 15000, access: 'create',
+  })
+  const withoutUrl = inspectConfig(raw, { env: { ...env, AGENTMEMORY_OBSIDIAN_URL: '' }, legacy: null })
+  assert.deepEqual(withoutUrl.errors.map(({ field, code }) => [field, code]), [['obsidian.url', 'REQUIRED']])
+})
+
+test('Obsidian nonempty invalid environment settings do not fall back to valid page values', () => {
+  const raw = { mode: MODE_OBSIDIAN, obsidian: { url: 'https://127.0.0.1:27124', folder: 'PageFolder' } }
+  const result = inspectConfig(raw, { legacy: null, env: {
+    AGENTMEMORY_OBSIDIAN_FOLDER: '../invalid',
+    AGENTMEMORY_OBSIDIAN_TIMEOUT_MS: 'not-a-number',
+    AGENTMEMORY_OBSIDIAN_ACCESS: 'invalid',
+  } })
+  assert.deepEqual(result.errors.map(({ field, code }) => [field, code]), [
+    ['obsidian.folder', 'BAD_PATH'], ['obsidian.timeoutMs', 'BAD_NUMBER'], ['obsidian.access', 'BAD_ENUM'],
+  ])
+})
+
 test('modeConfigChangesSignature：obsidian 四个普通字段任一变更都换签名', () => {
   const sig = (cfg) => signatureOf(resolveEffective(cfg, { env: {}, legacy: null }))
   const base = readConfig({

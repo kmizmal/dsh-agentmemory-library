@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { inspectConfig } from '../lib/config.mjs'
 
 const here = import.meta.dirname
 const vendorPkg = join(here, 'vendor', 'react-runtime', 'package.json')
@@ -73,6 +74,12 @@ function setup({ status = null, testResult = null, credentialResponse = null } =
       }
     } else if (path.startsWith('/api/agentmemory-library/obsidian-credentials')) {
       body = credentialResponse ? await credentialResponse(path, init) : { ok: true, source: null, environment: 'absent', settings: 'missing', writable: true }
+    } else if (path.endsWith('/validate-obsidian')) {
+      const draft = JSON.parse(init.body)
+      const publicView = status?.config ?? {}
+      const overrides = Object.keys(publicView.obsidianEnvironment ?? {}).map((key) => [key, publicView.obsidian[key]])
+      const result = inspectConfig({ ...draft, obsidian: { ...draft.obsidian, ...Object.fromEntries(overrides) } }, { env: {}, legacy: null })
+      body = { ok: result.ok, errors: result.errors }
     } else if (path.startsWith('/api/agentmemory-library/test')) {
       body = testResult ?? { ok: true, mode: 'cloud', read: true, write: true, latencyMs: 12 }
     } else if (path.startsWith('/api/agentmemory-library/legacy')) {
@@ -154,8 +161,9 @@ function setup({ status = null, testResult = null, credentialResponse = null } =
 
 const flush = async () => {
   await act(async () => {
-    await Promise.resolve()
-    await Promise.resolve()
+    // 保存链路现在是「本地校验 → 宿主校验（fetch）→ form.mutate（async）→ setState」，
+    // 只等两轮微任务不够；这里多排几轮，仍然不引入真实定时器。
+    for (let i = 0; i < 12; i += 1) await Promise.resolve()
   })
 }
 
@@ -222,7 +230,7 @@ it('Obsidian credential UI is separate, clears the typed Key, and requires confi
     credentialResponse(path, init) {
       if (path.endsWith('/clear')) settings = 'missing'
       else if (init.method === 'POST') settings = 'stored'
-      return { ok: true, source: 'environment', environment: 'valid', settings, origin, savedOrigin: settings === 'stored' ? origin : null, writable: true }
+      return { ok: true, source: settings === 'stored' ? 'settings' : null, environment: 'absent', settings, origin, savedOrigin: settings === 'stored' ? origin : null, writable: true }
     },
   })
   formState.value = { mode: 'obsidian', obsidian: { url: origin, folder: 'AgentMemory' } }
@@ -250,7 +258,7 @@ it('Obsidian credential UI is separate, clears the typed Key, and requires confi
   assert.deepEqual(JSON.parse(save.init.body), { token, origin })
   assert.equal(save.init.redirect, 'error')
   assert.equal(key.value, '')
-  assert.match(card.textContent, /环境变量正在覆盖配置页保存的凭据；修改页面凭据不会立即生效/)
+  assert.match(card.textContent, /当前来源：配置页/)
   assert.doesNotMatch(card.outerHTML, new RegExp(token))
   win.confirm = () => false
   await click(win, byText(win, '[data-aml-obsidian-credentials] button', '移除页面凭据'))
@@ -259,6 +267,40 @@ it('Obsidian credential UI is separate, clears the typed Key, and requires confi
   await click(win, byText(win, '[data-aml-obsidian-credentials] button', '移除页面凭据'))
   assert.deepEqual(JSON.parse(calls.fetch.find((row) => row.path.endsWith('/clear')).init.body), { confirm: true })
   assert.match(card.textContent, /页面凭据已移除/)
+})
+
+it('Obsidian env-provided fields are read-only and never enter the settings patch', async (t) => {
+  const origin = 'https://127.0.0.1:27124'
+  const { win, slots, formState, calls } = setup({
+    status: { ...OBSIDIAN_STATUS, config: { ...OBSIDIAN_STATUS.config,
+      obsidian: { url: origin, folder: '', timeoutMs: 6500, access: 'update' },
+      obsidianEnvironment: { url: 'AGENTMEMORY_OBSIDIAN_URL', timeoutMs: 'AGENTMEMORY_OBSIDIAN_TIMEOUT_MS', access: 'AGENTMEMORY_OBSIDIAN_ACCESS' },
+    } },
+    credentialResponse: () => ({ ok: true, source: 'environment', environment: 'valid', settings: 'stored', origin, writable: false }),
+  })
+  formState.value = { mode: 'obsidian', obsidian: { timeoutMs: 8000 } }
+  const root = createRoot(win.document.getElementById('root'))
+  t.after(() => act(async () => root.unmount()))
+  await act(async () => root.render(slots.components[0]()))
+  await flush()
+  const { url, folder, timeout } = obsidianInputs(win)
+  const access = win.document.querySelector('[data-aml-field] select')
+  assert.deepEqual([url.value, timeout.value, access.value], [origin, '6500', 'update'])
+  assert.ok(url.readOnly && timeout.readOnly && access.disabled)
+  for (const input of [url, timeout, access]) assert.match(input.parentElement.textContent, /来自环境变量/)
+  assert.equal(isDirty(win), false)
+  const card = win.document.querySelector('[data-aml-obsidian-credentials]')
+  assert.match(card.textContent, /已配置.*来自环境变量/)
+  assert.equal(card.querySelector('input[type=password]')?.value ?? '', '')
+  assert.equal([...card.querySelectorAll('button')].some((button) => /保存凭据|轮换凭据/.test(button.textContent) && !button.disabled), false)
+  await type(win, folder, 'PageFolder')
+  await click(win, saveButton(win))
+  assert.equal(calls.mutate.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.mutate[0].ops)), [{ op: 'set', path: ['obsidian', 'folder'], value: 'PageFolder' }])
+  assert.equal(formState.value.obsidian.timeoutMs, 8000)
+  await click(win, byText(win, '[data-aml-btn]', '测试连接'))
+  const payload = JSON.parse(calls.fetch.find((call) => call.path.endsWith('/test')).init.body)
+  assert.deepEqual(payload.obsidian, { folder: 'PageFolder' })
 })
 
 it('Obsidian credential UI distinguishes invalid environment and disabled storage', async (t) => {

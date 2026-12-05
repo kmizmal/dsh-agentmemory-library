@@ -278,6 +278,21 @@ DSH 原生工具的凭据有两种等价方式（stdio MCP 只支持环境变量
 2. **启动环境**：成对设置 `AGENTMEMORY_OBSIDIAN_TOKEN` + `AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN`
    （示例见下）。环境凭据优先；只要环境里提供了任何一半，就不会回退到页面凭据。
 
+**设置页与启动环境的取值关系（逐字段）**：四个 Obsidian 字段各自独立判断——`AGENTMEMORY_OBSIDIAN_URL` /
+`_FOLDER` / `_TIMEOUT_MS` / `_ACCESS` 只要在启动环境里**已设置且非空**，该字段就以环境变量为准：
+
+- 输入框显示**生效值**并标注「来自环境变量（变量名），只读」；保存与试连请求都**省略**这个字段，
+  不会用页面里的旧值（或空值、脱敏占位符）覆盖环境值。
+- 环境变量未设置或为空时，该字段沿用页面已保存的值，页面照常可编辑。
+- 必填校验按**生效值**判断：环境变量已提供 URL 时，页面不再要求重复填写；环境变量为空且页面也没有值时，
+  仍然提示必填。前后端用同一套规则（保存前宿主会再校验一次），所以某必填字段由环境变量提供时，
+  即使它不在提交数据里也能保存成功。
+- 环境变量本身不合规（例如超时填了 `abc`、目录带 `..`）时**不会**退回页面值，而是直接报错——
+  避免"页面看起来保存的是 A、实际跑的是环境里的 B"。
+- 凭据：两项环境变量**都**提供且有效时，凭据区只显示「已配置 · 来自环境变量（只读）」，不返回明文、
+  不提供 Key 输入与保存/轮换/移除按钮，页面凭据写入一律被拒绝（`OBSIDIAN_CREDENTIAL_ENV_OVERRIDE`）；
+  只提供其中一项时提示成对补齐，同样不回退到页面凭据。
+
 独占声明仍只走启动环境（两个入口一致；stdio 示例）：
 
 ```bash
@@ -316,6 +331,7 @@ profile 示例（**令牌不进 profile**）：
 | `OBSIDIAN_ORIGIN_MISMATCH` | 凭据绑定原点与配置原点不一致 | 让页面保存的原点与 `obsidian.url` 一致，或更新环境绑定后重启 |
 | `OBSIDIAN_CREDENTIAL_INVALID` | 页面保存的凭据格式不合法（空白字符、非回环原点等） | 重新保存完整 Key 与回环绑定原点 |
 | `OBSIDIAN_CREDENTIAL_STORE_UNAVAILABLE` | DSH 凭据存储不可用或不可写 | 使用启动环境变量方式 |
+| `OBSIDIAN_CREDENTIAL_ENV_OVERRIDE` | 凭据由启动环境提供时，页面仍尝试保存/移除凭据 | 在启动环境里成对修改或移除环境变量后重启；页面凭据此时不生效 |
 | `OBSIDIAN_HTTP_FORBIDDEN` | 明文 HTTP 未显式开启 | 用 HTTPS；确需回环 HTTP 才设 `ALLOW_HTTP=1` |
 | `OBSIDIAN_TLS_ERROR` | 证书校验失败 | 修复证书 / 配置 Node 信任链；不关闭校验 |
 | `OBSIDIAN_UNREACHABLE` / `OBSIDIAN_TIMEOUT` / `OBSIDIAN_NETWORK_ERROR` | 连不上 / 超时限 / 其他网络错误 | 确认 Obsidian 与插件在跑、端口、时限设置 |

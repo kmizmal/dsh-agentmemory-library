@@ -191,6 +191,53 @@ test('credential changes are offline; status and draft probe use the saved pair 
   assert.ok(fx.state.requests.every((request) => request.method === 'GET'))
 })
 
+test('Obsidian environment fields are projected while inactive, and omitted fields pass save validation', async (t) => {
+  const token = 'fixture-environment-only-key'
+  const fx = await startFakeObsidian({ token, files: new Map([['PageFolder/a.md', '# test']]) })
+  t.after(() => fx.close())
+  const env = {
+    AGENTMEMORY_OBSIDIAN_ALLOW_HTTP: '1', AGENTMEMORY_OBSIDIAN_URL: fx.origin,
+    AGENTMEMORY_OBSIDIAN_TIMEOUT_MS: '6500', AGENTMEMORY_OBSIDIAN_TOKEN: token,
+    AGENTMEMORY_OBSIDIAN_TOKEN_ORIGIN: fx.origin,
+  }
+  const raw = { mode: 'local', obsidian: { timeoutMs: 8000, access: 'create' } }
+  let written = false
+  const credentials = createObsidianCredentials({ env, getStore: () => ({
+    readRecord: async () => null, describeRecord: async () => ({ writable: true }),
+    modifyRecord: async () => { written = true },
+  }) })
+  const handler = createApiHandler({
+    ctx: { get: () => ({ requestRejection: () => undefined }) },
+    env, credentials, pool: new BackendPool(), readLegacy: () => null,
+    currentInspection: () => inspectionOf(raw, { env }),
+  })
+  const call = (route, body) => credentialCall(handler, {
+    method: body ? 'POST' : 'GET', url: `/api/agentmemory-library/${route}`,
+    headers: { 'content-type': 'application/json' }, body,
+  })
+  const status = await call('status')
+  assert.deepEqual(status.body.config.obsidianEnvironment, { url: 'AGENTMEMORY_OBSIDIAN_URL', timeoutMs: 'AGENTMEMORY_OBSIDIAN_TIMEOUT_MS' })
+  assert.deepEqual(status.body.config.obsidian, { url: fx.origin, folder: '', timeoutMs: 6500, access: 'create' })
+  assert.equal(status.text.includes(token), false)
+  const view = await call('obsidian-credentials')
+  assert.equal(view.body.environment, 'valid')
+  assert.equal(view.body.writable, false)
+  assert.equal(view.text.includes(token), false)
+
+  const refused = await call('obsidian-credentials', { token: 'fixture-page-key', origin: fx.origin })
+  assert.equal(refused.statusCode, 409)
+  assert.equal(written, false)
+
+  const draft = { mode: MODE_OBSIDIAN, obsidian: { folder: 'PageFolder' } }
+  assert.equal((await call('validate-obsidian', draft)).body.ok, true)
+  assert.equal((await call('validate-obsidian', { mode: MODE_OBSIDIAN })).body.errors[0].code, 'REQUIRED')
+  assert.equal(fx.state.requests.length, 0, 'save validation does not probe')
+  const probe = await call('test', draft)
+  assert.equal(probe.body.ok, true)
+  assert.equal(probe.body.read, true)
+  assert.equal(probe.text.includes(token), false)
+})
+
 test('async write guard cancels a rotated selection after consulting fresh configuration', async () => {
   let current = 'old'
   let resets = 0
