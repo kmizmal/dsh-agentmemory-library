@@ -16,16 +16,9 @@
 
 ## 为什么是插件
 
-skill 只能说「去 shell 里跑脚本」——每次都要一次 shell 启动 + 一次 node 冷启动，而且
-模型不必然会想起去跑。原生工具进 wire schema，模型每次组装 prompt 都看得见。
+日常检索、列表、读取、写入和替换由 DSH 原生工具或下文的 MCP 入口执行，共用 `lib/` 的后端实现，不需要安装或启动旧脚本。云端写入由后端提交到 WebDAV；检索使用本地镜像，离线返回的 `stale: true` 不能证明服务端没有匹配。
 
-检索、列表、读取的实现是从 AgentMemory 的**命令行检索脚本**
-（`search.mjs`）逐行移植的：同样的多词 AND、同样的 `score = 命中行数 + 标题命中 50`、
-同样的 frontmatter 解析，所以插件搜到的和命令行搜到的结果一致。
-收尾仍然 spawn 现成的 `publish.sh`，不重写它 —— cron 与手工命令行继续用同一份。
-
-云端模式**复用同一套读实现**：WebDAV 只负责把变化同步到本地镜像，检索/列表/读取仍然打在
-本机目录上。这样两种模式的行为不会漂移（见 `docs/DUAL-MODE.md` 的取舍说明）。
+[AgentMemory skill](skills/agentmemory-library/SKILL.md) 记录何时查证、何时归档，以及如何区分写入成功和索引维护。skill 自带的脚本只作[本地兼容回退和维护](skills/agentmemory-library/references/local-maintenance.md)，不再独立传输 WebDAV。可选的本地 `library_publish` 仍会调用所配置的维护脚本；它不是写库或检索新内容的前置条件。
 
 ## 给 DSH 之外的客户端：MCP 兼容层
 
