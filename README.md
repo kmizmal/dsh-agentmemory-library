@@ -38,26 +38,16 @@ Cursor / Cline / n8n / 自写脚本六种接法、密码不落盘的三种做法
 
 ## 安装
 
-```bash
-git clone https://github.com/kmizmal/dsh-agentmemory-library.git
-cd dsh-agentmemory-library
-mkdir -p dist
-archive=$(npm pack --ignore-scripts --pack-destination ./dist --silent)
-dsh plugin --profile web add "file:$(pwd)/dist/$archive"
-# 由 dsh-plugin-manager 的 reconcile() 自动追加进 dsh.profile.bundles（manifest 有 dsh.bundle 即可）
-dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
+已安装 DSH CLI 时，直接用 GitHub 链接安装，不用克隆仓库、构建或打包。在 Bash 或 PowerShell 中执行：
+
+```sh
+dsh plugin --profile web add "https://github.com/kmizmal/dsh-agentmemory-library#master"
 ```
 
-PowerShell 从仓库根执行（文件名含实际包版本）：
+`web` 是示例 profile，可换成你要安装的 CLI profile。这个链接跟随 GitHub 的 `master` 分支，
+锁文件会记录本次安装解析到的提交，不会在每次启动时自动更新。
 
-```powershell
-New-Item -ItemType Directory -Force ./dist | Out-Null
-$archive = npm pack --ignore-scripts --pack-destination ./dist --silent
-if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }
-dsh plugin --profile web add ('file:' + (Resolve-Path "./dist/$archive").Path)
-```
-
-装完必须**重启宿主**才生效（profile 在进程启动时装配；`client.js` 也要靠重启进客户端模块表）。
+如果该 profile 的宿主已在运行，安装后重启它；否则直接启动即可。开发与本地打包验证见[测试](#测试)。
 
 ## 设置页
 
