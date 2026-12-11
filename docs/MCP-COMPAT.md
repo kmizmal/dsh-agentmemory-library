@@ -3,10 +3,16 @@
 > 把 AgentMemory 资料库的七个 `library_*` 工具以 MCP 方式暴露给 **DSH 之外**的客户端。
 > **DSH 内部不要接这一层** —— 原生 `library_*` 工具就是正主，接进来只会多七个前缀重复的工具
 > 与一份多余的后端缓存。本层的唯一用途是别的工具要读写这个库。
-> 面向使用者/配置者的引导见 skill：[`agentmemory-library-mcp`](../../../.agents/skills/agentmemory-library-mcp/SKILL.md)
+> 面向使用者/配置者的引导见 [MCP 配置](MCP-CONFIG.md)。
 > 本文是**实现说明**，讲取舍与验证方法。
 
 ---
+
+## 协议与结果约定
+
+客户端先发 initialize，按返回版本协商，再发 notifications/initialized。三种版本均返回文本 JSON；2025-06-18 的成功工具结果另含 structuredContent。工具参数按 tools/list 的 inputSchema 校验，含布尔、字符串、枚举以及整数范围（limit 1–200；count 为正安全整数）；不转换字符串或未声明字段。参数不符/未知工具是 JSON-RPC -32602，业务失败为正常工具结果 isError=true。search/list 的 partial 与 warning 不可当作完整库的否定结论。
+
+内置维护的两个脚本入口（DSH 和 MCP）都显式传当前本地库，不使用进程工作目录推断。只刷新本地索引；不探活远程服务、不检查备份、不出站。常规真实包入口测试见 README 的测试一节。
 
 ## 1. 它是什么
 
@@ -46,9 +52,9 @@ node --input-type=module -e "import('@modelcontextprotocol/server')"
 | 方法 | 行为 |
 |---|---|
 | `initialize` | 回声客户端请求的协议版本（支持 `2025-06-18` / `2025-03-26` / `2024-11-05`）；`capabilities: { tools: { listChanged: false } }` |
-| `notifications/initialized` | 只记 stderr，不回复 |
+| `notifications/initialized` | 握手后标记客户端已就绪，不回复 |
 | `ping` | `{}` |
-| `tools/list` | 七个工具，`inputSchema` 与 `index.js` 的 `defineTool` 参数逐字对齐 |
+| `tools/list` | 七个工具；按返回的 inputSchema 严格校验入参 |
 | `tools/call` | 走 `TOOLS[].run()` |
 | `resources/list`、`prompts/list` | 返回空数组（不声明能力，但客户端偶尔会问） |
 | 未知方法 | `-32601` |
@@ -61,14 +67,14 @@ flowchart TD
   B -->|是| C["result.content=[text: {ok:false,code,message}]<br/>isError:true"]
   B -->|否| D{value.ok === false?}
   D -->|是| E["content + isError:true<br/>（无 structuredContent）"]
-  D -->|否| F["content + structuredContent + isError:false"]
+  D -->|否| F["content + isError:false（2025-06-18 另含 structuredContent）"]
 ```
 
 三条要点：
 
 1. **业务失败不升级成协议错误**。`PATH_ESCAPES_LIBRARY` 这类应当让模型看见并自行纠正，所以留在 `result` 里，只置 `isError:true`。
 2. **`isError:true` 时不带 `structuredContent`** —— 遵守「声明了 `outputSchema` 就必须给 `structuredContent`」的对偶：本层没声明 `outputSchema`，出错时就别给结构化内容，避免客户端按 schema 校验失败。
-3. **`library_publish` 的失败要看 `exitCode`**，不是 `ok`：退出码 2（服务异常/备份过期）不代表内容没落盘。
+3. 写与索引是两个结果。写入成功后若收尾失败，只重试维护；内置发布不检查服务或备份。
 
 ## 4. 实测记录（2026-11-15；obsidian 子进程往返为后续批次补充）
 
@@ -164,7 +170,7 @@ JSON 表示的 HTTP `ETag` 不同；AgentMemory 核对它是否匹配正文，�
 → 内容校验（`BAD_CONTENT`）→ 索引生成物拒绝（`INDEX_FILE_WRITE_REFUSED`）→ 路径校验
 （`OBSIDIAN_BAD_PATH`）→ access（read → `OBSIDIAN_WRITE_FORBIDDEN`）→ 独占声明（缺 →
 `OBSIDIAN_SCOPE_NOT_DECLARED`；不符 → `OBSIDIAN_SCOPE_MISMATCH`）→ mode（缺省按 `create`；
-overwrite/append → `OBSIDIAN_UPDATE_NOT_PERMITTED`；非法值 → `BAD_MODE`）→ create 携带
+overwrite/append → `OBSIDIAN_UPDATE_NOT_PERMITTED`；MCP 非法枚举在分派前已被拒绝）→ create 携带
 ifMatch → `OBSIDIAN_UPDATE_NOT_PERMITTED` → 上游版本白名单（getStatus 取 `versions.self`，
 不在白名单 → `OBSIDIAN_WRITE_NOT_VERIFIED`；生产白名单恒空）→ 逐级列举核验父目录（不自动
 建目录，404 → `OBSIDIAN_DIR_UNDETERMINED`；大小写别名 → `OBSIDIAN_CONFLICT`）→ `PUT` +
@@ -173,7 +179,7 @@ ifMatch → `OBSIDIAN_UPDATE_NOT_PERMITTED` → 上游版本白名单（getStatu
 协议不符拒绝**（fail-closed）；工具 `ifMatch` 只接受单个强 ETag（由本后端签发），创建成功
 返回 HMAC 绑定「路径 + 上游内容版本」的工具 `version`。`library_write` / `library_replace`
 已新增可选 `ifMatch` 参数（更新闸未开放，传了也不解锁）；obsidian 模式 `library_write` 省略
-`mode` 按 `create` 处理（本地/云端缺省仍为 `overwrite`，非法值在入口报 `BAD_MODE`）。
+`mode` 按 `create` 处理（本地/云端缺省仍为 `overwrite`，非法枚举在 MCP 参数检查时报 -32602）。
 
 自测：`node scripts/test-mcp.mjs` —— stdio 冒烟已改为**显式临时根 + 清洗 `AGENTMEMORY_*` 环境**，
 不继承真实 Obsidian/云端凭据；只读 23 项断言（`--write` 时 26 项），其中 obsidian 部分是两个

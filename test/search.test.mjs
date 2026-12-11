@@ -11,6 +11,8 @@ import {
   formatReadDocument,
   HARD_MAX_READ_BYTES,
   listDir,
+  listResult,
+  QUERY_LIMITS,
   loadIndex,
   pickDocumentPath,
   readFile,
@@ -385,18 +387,70 @@ test('pickDocumentPath parity：精确 / basename / 唯一包含 / 歧义候选�
     return abs ? path.relative(root, abs).split(path.sep).join('/') : undefined
   }
   // 命中层一一对齐：精确 rel、basename（含大小写不敏感）、唯一归一化包含
-  for (const frag of ['00 总览.md', '经验库/踩坑.md', '踩坑.md', 'notes.md', '长文', '网络调试笔记']) {
+  for (const frag of ['00 总览.md', '经验库/踩坑.md', 'notes.md', '长文', '网络调试笔记']) {
     assert.equal(pickDocumentPath(paths, frag), relOfResolve(frag), `frag=${frag}`)
   }
   // 无命中：两边都 undefined
   assert.equal(pickDocumentPath(paths, '不存在xyz'), undefined)
   assert.equal(relOfResolve('不存在xyz'), undefined)
   // 歧义：错误码与候选列表（含顺序）逐字一致
-  for (const frag of ['踩坑', '网络调试']) {
+  for (const frag of ['踩坑.md', '踩坑', '网络调试']) {
     const fromLib = errorOf(() => resolveFile(root, frag))
     const fromPure = errorOf(() => pickDocumentPath(paths, frag))
     assert.equal(fromLib.code, 'AMBIGUOUS_PATH', `frag=${frag}`)
     assert.equal(fromPure.code, 'AMBIGUOUS_PATH', `frag=${frag}`)
     assert.equal(fromPure.message, fromLib.message, `frag=${frag} 的候选列表与 resolveFile 不一致`)
   }
+})
+
+test('查询契约：精确路径优先，同名候选按相对路径排序', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aml-query-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  for (const dir of ['A', 'B']) {
+    fs.mkdirSync(path.join(root, dir))
+    fs.writeFileSync(path.join(root, dir, 'daily.md'), '# ' + dir)
+  }
+  assert.throws(() => readFile(root, 'daily.md'), e =>
+    e.code === 'AMBIGUOUS_PATH' && e.details.candidates.join('|') === 'A/daily.md|B/daily.md')
+  fs.writeFileSync(path.join(root, 'daily.md'), '# root')
+  assert.equal(readFile(root, 'daily.md').path, 'daily.md')
+  assert.equal(readFile(root, 'B/daily.md').path, 'B/daily.md')
+})
+
+test('查询契约：无 frontmatter 的 H1、文件名可命中，文件名不编造证据行', () => {
+  const docs = [{path: 'weekly.md', content: '开头\r\n# 核对单\r\n正文-only\r\n核对单'}]
+  const opts = {titlesOnly: true}
+  const hit = searchDocuments(docs, '核对单', opts).hits[0]
+  assert.equal(hit.title, '核对单')
+  assert.deepEqual(hit.matches, [{line: 2, text: '# 核对单'}])
+  assert.equal(hit.matchCount, 1)
+  assert.deepEqual(searchDocuments(docs, 'weekly.md', opts).hits[0].matches, [])
+  assert.equal(searchDocuments(docs, '正文-only', opts).total, 0)
+})
+
+test('查询契约：扫描跳过大笔记仍报告其余命中，浅列表明确标记元数据限制', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aml-budget-'))
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}))
+  fs.mkdirSync(path.join(root, 'notes'))
+  fs.writeFileSync(path.join(root, 'notes', 'a.md'), 'x'.repeat(QUERY_LIMITS.fileBytes + 1) + '\n# 尾部')
+  fs.writeFileSync(path.join(root, 'notes', 'b.md'), '# 正常\nfixture keyword')
+  const result = search(root, 'fixture keyword')
+  assert.equal(result.partial, true)
+  assert.ok(result.warning)
+  assert.deepEqual(result.hits.map(h => h.path), ['notes/b.md'])
+  const listing = listResult(root, 'notes', {limit: 1})
+  assert.equal(listing.partial, true)
+  assert.equal(listing.entries.length, 1)
+  assert.equal(listing.entries[0].metadataPartial, true)
+  assert.equal(listing.entries[0].title, '')
+  assert.ok(readFile(root, 'notes/a.md', {lines: '2-2'}).content.endsWith('# 尾部'))
+  assert.throws(() => readFile(root, 'notes/a.md', {lines: '1-1'}), e => e.code === 'FILE_TOO_LARGE')
+})
+
+test('查询契约：未提供可信 size 也按 UTF-8 字节计算软上限；计数不受预览限制', () => {
+  const doc = { path: 'a.md', content: '甲甲甲\n甲甲\n甲\n', size: 0 }
+  assert.throws(() => formatReadDocument(doc, {maxBytes: 8}), e => e.code === 'FILE_TOO_LARGE')
+  const hit = searchDocuments([doc], '甲', {maxMatches: 1}).hits[0]
+  assert.equal(hit.matchCount, 3)
+  assert.equal(hit.matches.length, 1)
 })

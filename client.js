@@ -91,7 +91,7 @@
 
       // ── HTTP helpers ───────────────────────────────────────────────────────
       function jget(path) {
-        return fetch(API + path, { credentials: 'same-origin', headers: { accept: 'application/json' } }).then(function (res) {
+        return fetch(API + path, { credentials: 'same-origin', redirect: 'error', referrerPolicy: 'same-origin', headers: { accept: 'application/json' } }).then(function (res) {
           return res.json().then(
             function (body) {
               return body
@@ -528,7 +528,15 @@
           if (mode === 'cloud') {
             var url = trimmed(current('url'))
             if (!url) found.url = '云端模式必须填写 WebDAV 地址'
-            else if (!/^https?:\/\//i.test(url)) found.url = '地址必须以 http:// 或 https:// 开头'
+            else {
+              try {
+                var parsedDav = new URL(url)
+                if (!/^https?:\/\/[^/\\?#]/i.test(url) || /[?#\\\s\u0000-\u001f]/.test(url) ||
+                    /^https?:\/\/[^/]*@/i.test(url) || parsedDav.username || parsedDav.password || /\/{2,}/.test(parsedDav.pathname)) {
+                  found.url = '请填写有效的 http(s) 目录地址，不带用户信息、查询参数或片段'
+                }
+              } catch (_) { found.url = '请填写有效的 http(s) WebDAV 目录地址' }
+            }
             if (!trimmed(current('username'))) found.username = '云端模式必须填写账号'
             // 换了地址/账号就必须重填密码：旧密码属于旧目标，留着它等于把凭据发给新服务端。
             var urlChanged = trimmed(current('url')) !== trimmed(cloudValue.url)
@@ -719,10 +727,10 @@
             return
           }
           setTest({ phase: 'running', text: '正在连接…' })
-          var payload = {
-            mode: current('mode'),
-            local: { root: trimmed(current('localRoot')) },
-            cloud: {
+          var payload = { mode: current('mode') }
+          if (payload.mode === 'local') payload.local = { root: trimmed(current('localRoot')) }
+          if (payload.mode === 'cloud') {
+            payload.cloud = {
               url: trimmed(current('url')),
               username: trimmed(current('username')),
               password: current('password'),
@@ -731,10 +739,10 @@
               timeoutMs: intOr(current('timeout'), 20000),
               retries: intOr(current('retries'), 2),
               insecureTls: current('insecureTls') === true,
-            },
-            write: writeTest === true,
+            }
+            payload.write = writeTest === true
           }
-          if (current('mode') === 'obsidian') {
+          if (payload.mode === 'obsidian') {
             if (!statusReady) {
               setTest({ phase: 'failed', kind: 'bad', text: '还没取到宿主状态，无法确认哪些字段由环境变量提供；请稍候重试' })
               return
@@ -743,7 +751,6 @@
             // Obsidian 只送页面能改的公开字段（环境变量提供的字段由宿主按环境取值），
             // 且永远不做 WebDAV 写探针。
             payload.obsidian = obsidianDraft()
-            payload.write = false
           }
           jpost('/test', payload)
             .then(function (data) {
@@ -770,6 +777,7 @@
                   }
                 } else {
                   bits.push('读取 ✓')
+                  if (data.write === null) bits.push('写入未测试')
                   if (data.write === true) bits.push('写入 ✓')
                   if (data.write === false) {
                     bits.push('写入 ✗（' + (data.writeCode || '无权限') + '）')

@@ -16,15 +16,16 @@ function main(args) {
     for (const {path,abs} of walk(root)) if (statSync(abs).mtimeMs >= since) console.log('  '+path)
     return 0
   }
-  const {index:idx, markdown} = rebuildIndex(root)
-  console.log(`✓ 本地索引已重建：${idx.total} 个文件`)
-  if (flags.has('--verify')) {
-    try {
-      const json=join(root,'_index.json'), md=join(root,'_索引.md')
-      if (![json,md].every(p=>lstatSync(p).isFile()) || JSON.stringify(JSON.parse(readFileSync(json,'utf8'))) !== JSON.stringify(idx) || readFileSync(md,'utf8') !== markdown) throw new Error('索引不匹配')
-      console.log('✓ 本地索引回读通过（未检查服务或备份）')
-    } catch(e) { console.error(`✗ 本地核验失败：${e.message}`); return 2 }
-  }
+  try {
+    const {index} = rebuildIndex(root, flags.has('--verify') ? ({index, markdown}) => {
+      try {
+        const json=join(root,'_index.json'), md=join(root,'_索引.md')
+        if (![json,md].every(p=>lstatSync(p).isFile()) || JSON.stringify(JSON.parse(readFileSync(json,'utf8'))) !== JSON.stringify(index) || readFileSync(md,'utf8') !== markdown) throw new Error('索引不匹配')
+      } catch (cause) { throw Object.assign(new Error('本地核验失败：'+cause.message), {code:'VERIFY_FAILED'}) }
+    } : undefined)
+    console.log('✓ 本地索引已重建：'+index.total+' 个文件')
+    if (flags.has('--verify')) console.log('✓ 本地索引回读通过（未检查服务或备份）')
+  } catch(e) { if(e.code !== 'VERIFY_FAILED') throw e; console.error('✗ '+e.message); return 2 }
   return 0
 }
 try { process.exitCode=main(process.argv.slice(2)) } catch(e) {console.error(`✗ ${e.message}`);process.exitCode=1}

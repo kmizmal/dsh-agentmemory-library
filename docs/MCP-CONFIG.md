@@ -27,11 +27,12 @@ ls -d ~/notes          # 换成你的库根
 
 ## 2. 最小配置（本地模式）
 
-先不接客户端，直接验桥能不能起来。三行 JSON-RPC 喂进去，应该回三行：
+先不接客户端，直接验桥能不能起来。四条 JSON-RPC 消息中，三条请求会回包，一条初始化通知不会回包：
 
 ```bash
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"library_status","arguments":{}}}' \
   | node <仓库目录>/mcp/server.mjs
@@ -85,7 +86,7 @@ AGENTMEMORY_LOCAL_ROOT
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `AGENTMEMORY_PUBLISH_SCRIPT` | 自动探测 | `library_publish` 调用的脚本。探测顺序 `$DSH_HOME/skills/…` → `$DSH_AGENTS_HOME/skills/…`（默认 `~/.agents/skills`），取第一个存在的 `agentmemory-library/scripts/publish.sh` |
+| `AGENTMEMORY_PUBLISH_SCRIPT` | 包内 publish.mjs | 可显式指定受信的本地 JS 或兼容 .sh；内置脚本通过 Node 运行，目标是当前 local 库。 |
 | `AGENTMEMORY_DEFAULT_LIMIT` | `10` | `library_search` / `library_list` 默认条数 |
 | `AGENTMEMORY_MAX_READ_BYTES` | `524288` | 单篇读回上限（512 KB），超出报错而不是截断 |
 
@@ -213,6 +214,8 @@ def call(method, params=None, _id=1):
             return msg
 
 call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}, 1)
+proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+proc.stdin.flush()
 res = call("tools/call", {"name": "library_search",
                           "arguments": {"query": "掉盘", "limit": 3}}, 2)
 print(res["result"]["structuredContent"]["hits"])
@@ -241,6 +244,7 @@ const call = (id, method, params = {}) =>
   })
 
 await call(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {} })
+child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
 const res = await call(2, 'tools/call', { name: 'library_status', arguments: {} })
 console.log(res.result.structuredContent)
 child.kill()
@@ -347,8 +351,8 @@ AGENTMEMORY_MODE=local AGENTMEMORY_LOCAL_ROOT=/your/root \
 ## 8. 已知限制
 
 1. **只实现 tools 能力**。`resources/list`、`prompts/list` 返回空数组兜底；`tasks` / sampling / elicitation 未实现。
-2. **业务失败不升级成协议错误**。`structuredContent.ok === false` 时结果带 `isError: true`，但 JSON-RPC 层仍是正常 `result`，这样调用方看得见 `code`（`PATH_ESCAPES_LIBRARY` / `ABSOLUTE_PATH_NOT_ALLOWED` / `CONFIG_INVALID` / `LIBRARY_ROOT_MISSING` / `AMBIGUOUS_MATCH` …）。只有方法不存在、JSON 解析失败这类才回 JSON-RPC `error`。
+2. **业务失败不升级成协议错误**。工具结果以 `isError: true` 和文本 JSON 报告安全的错误码；协议方法不存在、参数与 schema 不符、解析失败返回 JSON-RPC `error`。
 3. **路径永远只能落在库根内**。`../../etc/passwd` → `PATH_ESCAPES_LIBRARY`；`/etc/passwd` → `ABSOLUTE_PATH_NOT_ALLOWED`。校验复用 `lib/paths.mjs`，桥里没有第二套实现。
-4. **云端模式的镜像是两份**（如果你同时在 DSH 里用）。DSH 插件进程与桥子进程各持一个后端池，镜像缓存与 `.dsh-mirror.json` 互不可见，TTL 内可能读到对方还没同步的快照。要么调小 `AGENTMEMORY_CLOUD_REFRESH_TTL_MS`，要么只让一边写。
+4. **两种入口各有自己的进程/后端池**。如果选择相同的镜像目录则共享磁盘缓存，不代表两个客户端各有一份独立数据；查询的 TTL 与离线状态仍须以当前调用结果为准。
 5. **stdout 是协议信道**。任何 `console.log` 都会破坏 JSON-RPC 流，调试写 `console.error`。
 6. **协议版本**：支持 `2025-06-18` / `2025-03-26` / `2024-11-05`，请求哪个回哪个，都不认则回最新。

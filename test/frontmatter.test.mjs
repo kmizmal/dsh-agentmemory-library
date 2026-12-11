@@ -71,3 +71,10 @@ test('tags 去重且 EMPTY_FM 不被污染', () => {
   assert.deepEqual(fm.tags, ['x'])
   assert.deepEqual(EMPTY_FM.tags, [], '空壳常量必须保持干净')
 })
+
+test('标题范围：首个非代码块 H1；围栏或分隔线前缀不是有效字段边界', () => {
+  const body = ['~~~md', '# 示例注释', '~~~', '  # 正式标题 ###'].join('\n')
+  assert.equal(frontmatterOf(doc('summary: 简报', body)).title, '正式标题')
+  assert.equal(frontmatterOf('---x\nsummary: 非元数据\n---\n# 正文').bodyStart, 0)
+  assert.equal(frontmatterOf('---\nsummary: 需要闭合\n---x\n# 正文').bodyStart, 0)
+})

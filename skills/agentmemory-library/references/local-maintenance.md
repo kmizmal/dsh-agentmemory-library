@@ -19,7 +19,7 @@ node scripts/sync.mjs --index
 node scripts/publish.mjs --check
 ```
 
-`search.mjs` 直接查当前本地文件；刷新索引不是检索到新文件的前置条件。`sync.mjs --index` 只重建 `_索引.md` 和 `_index.json`。`publish.mjs` 默认也是刷新本地索引，`--check` 只读、不重建，`--verify` 重建后回读核对，`--no-verify` 保留为兼容选项；`bash scripts/publish.sh` 是兼容入口。没有隐式上传、服务探活或备份任务。插件的 `library_publish` 可能运行库目录下另外配置的维护脚本，不等同于这里的本地入口。
+`search.mjs` 直接查当前本地文件；刷新索引不是检索到新文件的前置条件。`sync.mjs --index` 只重建 `_索引.md` 和 `_index.json`。`publish.mjs` 默认也是刷新本地索引，`--check` 只读、不重建，`--verify` 重建后回读核对，`--no-verify` 保留为兼容选项；`bash scripts/publish.sh` 是兼容入口。没有隐式上传、服务探活或备份任务。插件和 MCP 默认运行包内的同一个 Node 入口，显式传入当前 local 库。若手动配置其他受信脚本，行为以该脚本为准。
 
 独立 WebDAV 传输已退役：无参数 `sync.mjs`、旧下载/清理选项及 `upload.mjs` 的传输模式会以非零退出，不执行网络请求或删除。需要云端读写时使用插件当前配置的云后端；不要复活备份脚本里的旧传输逻辑。旧状态文件的保留/清理不由这些入口负责。
 

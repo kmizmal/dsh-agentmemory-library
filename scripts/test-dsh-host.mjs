@@ -21,6 +21,12 @@ import os from 'node:os'
 import { ALLOW_HTTP_ENV, TOKEN_ENV, TOKEN_ORIGIN_ENV } from '../lib/obsidian-config.mjs'
 import { startFakeObsidian } from '../test/fixtures/obsidian.mjs'
 
+if (process.argv.includes('--smoke')) {
+  const { smoke } = await import('../test/package-host-smoke.mjs')
+  await smoke(process.env.AML_TEST_PACKAGE_ROOT || path.resolve(import.meta.dirname,'..'))
+  process.exit(0)
+}
+
 // 封闭化：清掉继承的全部 AGENTMEMORY_*（真实库根、云端账号密码、Obsidian 令牌
 // 都不许进被测进程）。插件配置由本脚本显式构造，不依赖任何环境变量。
 for (const key of Object.keys(process.env)) {
@@ -28,15 +34,15 @@ for (const key of Object.keys(process.env)) {
 }
 
 const hostRoot = path.resolve(
-  process.env.DSH_HOST_MODULE_ROOT || '/root/.nvm/versions/node/v24.18.0/lib/node_modules/@deepseek-ai/dsh/node_modules',
+  process.env.DSH_HOST_MODULE_ROOT || path.join(import.meta.dirname, '..', 'node_modules'),
 )
 // 前置核查：宿主模块根不存在就明确说「未运行：缺什么」，绝不带病往下跑，
 // 也绝不把脚本里写死的 Linux 默认路径当作本机可运行的证据。
-if (!fs.existsSync(path.join(hostRoot, 'host-test.mjs'))) {
+if (!fs.existsSync(path.join(hostRoot, '@deepseek-ai', 'dsh-app-boot', 'package.json'))) {
   console.error(
-    `[test-dsh-host] 未运行：缺 DSH 宿主模块根 —— ${hostRoot} 下没有 host-test.mjs。\n` +
+    `[test-dsh-host] 未运行：缺 DSH 宿主模块根 —— ${hostRoot} 下没有 @deepseek-ai/dsh-app-boot。\n` +
       '请设置 DSH_HOST_MODULE_ROOT 指向包含 @deepseek-ai/dsh 的 node_modules 目录\n' +
-      '（脚本默认的 Linux 路径只对原作者环境成立，不构成本机可运行的证据）。\n' +
+      '（完整集成需要 Cordis、dsh-app-boot 和 native executor；桌面发行版可用 --smoke）。\n' +
       'obsidian 宿主往返未运行：缺宿主模块根。',
   )
   process.exit(1)
@@ -56,6 +62,7 @@ registerHooks({
 
 const pluginRoot = path.resolve(import.meta.dirname, '..')
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'aml-host-'))
+process.env.USERPROFILE = process.env.HOME = process.env.DSH_HOME = process.env.DSH_AGENTS_HOME = work
 const libraryRoot = path.join(work, 'library')
 fs.mkdirSync(path.join(libraryRoot, '主题'), { recursive: true })
 const doc = (fm, body) => `---\n${fm}\n---\n${body}`
@@ -70,19 +77,13 @@ fs.writeFileSync(
 // 假的 publish.sh：验退出码传递与输出捕获，不跑真脚本（避免污染真库索引）
 // 存在开关文件时以退出码 2 失败 —— 用来验「写库成功、收尾失败」不会把写库结果翻成 ok:false
 const publishFailsWhen = path.join(work, 'publish-fail.flag')
-const fakePublish = path.join(work, 'publish.sh')
-fs.writeFileSync(
-  fakePublish,
-  [
-    '#!/bin/bash',
-    `if [ -f "${publishFailsWhen}" ]; then echo "index boom" >&2; exit 2; fi`,
-    'echo "fake publish $*"',
-    'echo "warn" >&2',
-    'exit 0',
-    '',
-  ].join('\n'),
-  { mode: 0o755 },
-)
+const fakePublish = path.join(work, 'publish.mjs')
+fs.writeFileSync(fakePublish, [
+  "import {existsSync} from 'node:fs'",
+  "console.log('fake publish ' + process.argv.slice(2).join(' '))",
+  "console.error('warn')",
+  'if (existsSync(' + JSON.stringify(publishFailsWhen) + ')) process.exitCode = 2',
+].join('\n'))
 
 const [{ Context, Service }, tools, boot, nativeExecutor] = await Promise.all([
   load('@deepseek-ai/cordis'),

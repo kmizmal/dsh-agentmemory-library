@@ -41,10 +41,20 @@ Cursor / Cline / n8n / 自写脚本六种接法、密码不落盘的三种做法
 ```bash
 git clone https://github.com/kmizmal/dsh-agentmemory-library.git
 cd dsh-agentmemory-library
-npm pack --ignore-scripts --pack-destination ./dist/
-dsh plugin --profile web add file:$(pwd)/dist/dsh-agentmemory-library-0.3.0.tgz
+mkdir -p dist
+archive=$(npm pack --ignore-scripts --pack-destination ./dist --silent)
+dsh plugin --profile web add "file:$(pwd)/dist/$archive"
 # 由 dsh-plugin-manager 的 reconcile() 自动追加进 dsh.profile.bundles（manifest 有 dsh.bundle 即可）
 dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
+```
+
+PowerShell 从仓库根执行（文件名含实际包版本）：
+
+```powershell
+New-Item -ItemType Directory -Force ./dist | Out-Null
+$archive = npm pack --ignore-scripts --pack-destination ./dist --silent
+if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }
+dsh plugin --profile web add ('file:' + (Resolve-Path "./dist/$archive").Path)
 ```
 
 装完必须**重启宿主**才生效（profile 在进程启动时装配；`client.js` 也要靠重启进客户端模块表）。
@@ -112,7 +122,7 @@ dsh --profile web --dump-config 2>/dev/null | grep agentmemory-library
 | --- | --- | --- | --- | --- |
 | `mode` | `local` \| `cloud` \| `obsidian` | `local` | 是 | 存储模式 |
 | `root` | string | `''` | 否 | **兼容字段**，等价于 `local.root`（`local.root` 优先）。旧配置不用改 |
-| `publishScript` | string | 自动探测 | 否 | 收尾脚本（仅本地模式）。按 `$DSH_HOME/skills/…` → `$DSH_AGENTS_HOME/skills/…`（默认 `~/.agents/skills`）找第一个存在的 `agentmemory-library/scripts/publish.sh` |
+| `publishScript` | string | 包内 Node 入口 | 否 | 默认运行包内 `skills/agentmemory-library/scripts/publish.mjs`，只维护当前本地库。可显式指定受信的 JS 或兼容 .sh 脚本。 |
 | `defaultLimit` | number | `10` | 否 | 检索/列表默认条数 |
 | `maxReadBytes` | number | `524288` | 否 | 整篇读回的字节上限 |
 | `publishTimeoutMs` | number | `120000` | 否 | publish 超时 |
@@ -365,7 +375,7 @@ profile 示例（**令牌不进 profile**）：
 | `library_read` | `path`（必填）、`lines?` | frontmatter 解析结果 + 带行号正文；`lines` 形如 `"40-90"` / `"120"` |
 | `library_write` | `path`、`content`（必填）、`mode?`、`ifMatch?`、`publish?` | `overwrite`（默认）/ `create` / `append`；本地=原子写，云端=先 PUT 再更新镜像；内容相同则 `changed:false`。obsidian 模式缺省 `mode` 按 `create`（写按阶段过闸） |
 | `library_replace` | `path`、`oldString`、`newString`、`all?`、`count?`、`ifMatch?`、`publish?` | **精准替换**：只改一处；默认要求唯一命中，多处报 `AMBIGUOUS_MATCH` 并列行号；`all:true` 全替换。obsidian 模式一律 `OBSIDIAN_UPDATE_NOT_PERMITTED` |
-| `library_publish` | `check?`、`noVerify?` | spawn `publish.sh`，返回真实 `exitCode` 与输出尾部（**仅本地模式**；云端返回 `PUBLISH_CLOUD_UNSUPPORTED`） |
+| `library_publish` | `check?`、`noVerify?` | 默认用 Node 运行内置维护脚本，返回真实 `exitCode` 与输出尾部（**仅本地模式**；云端返回 `PUBLISH_CLOUD_UNSUPPORTED`） |
 | `library_status` | `probe?` | 当前走哪条后端、生效库根/镜像目录、文件数、上次同步、密码是否已存；`probe:true` 会真的连一次服务端（云端 PROPFIND；obsidian 只读探测，恰好 2 个 GET），`probe:false` 恒零出站 |
 
 所有失败都以 `{ok:false, code, message}` 的结构化结果返回，**从不抛给宿主**——
@@ -468,24 +478,11 @@ HTTP 接口（`/api/agentmemory-library/*`）有两道闸：DSH 的信任栅栏
 
 ## 写库与 `publish` 的关系
 
-**写库不需要 publish。** `library_search` / `library_list` 的检索面每次 `readdirSync` + 逐文件
-现读（`lib/search.mjs` 的 `allMarkdown()`），`_index.json` 只用于给 system prompt 填
-「当前索引 N 个文件」。
+**写库不需要 publish。** 查询当前笔记，不依赖生成的索引；受预算限制时结果会标记 `partial: true` 并给出提示。
 
-`publish.sh` 只服务：Obsidian 里浏览的 `_索引.md`、CLI `search.mjs --index` / `--list` 的元数据、
-`upload.mjs`、以及 cron 的重建 —— 所以它是**可选收尾**，攒几处改动跑一次即可。
+默认 `library_publish` 用 Node 在**当前本地库**重建 `_索引.md`、`_index.json`。`check:true` 只读检查最近改动，`noVerify:true` 保留兼容参数。内置维护不上传、不探活服务、不检查备份；显式自定义脚本按脚本自己的约定工作。旧的 .sh 脚本需要 Bash。
 
-`publish:true` 之所以是可选参数而不是默认折叠，是因为折叠会带来四个真实故障：
-
-| 折叠的后果 | 现在为什么不这么做 |
-| --- | --- |
-| 并发写必有一个失败 | `lib/publish.mjs` 的 `publishing` 互斥会抛 `PUBLISH_IN_PROGRESS` |
-| 写库成败被备份时效污染 | 退出码 2 含「服务异常/备份过期」；已落盘的写会被报成 `ok:false`，模型随即重试重复写 |
-| 一处改动触发全库重建 | 17MB / 219 文件全扫并重写两个生成物（仅索引 165–530ms，整套 1.9s） |
-| `publish.sh` 缺失连改字都不行 | 现在只有 publish 报 `PUBLISH_SCRIPT_MISSING` |
-
-云端模式不跑 publish：索引、服务健康、备份时效都属于**持有 WebDAV 数据的那台库主机**，
-请在那边用本地模式跑（或直接跑 `publish.sh`）。
+写/替换可显式传 `publish:true`。请分别看写操作的 `ok` 和嵌套的 `publish.ok`：如果笔记已写，索引失败只需重试维护，不要重复写入。云端/Obsidian 不支持本地发布。
 
 ## 为什么要 `library_replace`
 
@@ -545,35 +542,20 @@ G1–G11 的逐项验收（命令、退出码、每个缺口对应哪些用例�
 
 ## 测试
 
+开发环境使用 Node 24+。只有测试依赖 React、React DOM 和 jsdom，运行插件不需要它们。
+
 ```bash
-node --test test/*.test.mjs        # 全量套件（含 obsidian-http / obsidian-backend / obsidian-write 三组 obsidian 套件）
-node scripts/check.mjs             # node --check 全量（含 client.js）+ manifest 契约
-node scripts/test-dsh-host.mjs     # 真宿主锚点集成（七个工具全量往返）
+npm ci --ignore-scripts --legacy-peer-deps  # 安装锁定的开发依赖
+npm test                                 # 源码测试；不是发布验收
+npm run check                            # 包含 MCP、维护脚本和嵌套测试的语法/清单检查
+npm run test:package                     # npm pack 后离线装入临时目录，验证两种真实包入口
+npm run test:acceptance                  # 普通合成回归、严格 React/JSDOM、真实包双入口
+npm run test:release                     # 完整开发套件 + 严格渲染、真实包双入口
 ```
 
-- `test/helpers/fake-dav.mjs` 是内存版 WebDAV 服务（PROPFIND/GET/PUT/MKCOL/DELETE），
-  测认证、404、5xx 重试、超时、远端删除、空目录保护，全部走本地回环，不碰真库。
-- `test/client.test.mjs` 用 jsdom 加载 `client.js`，断言自注册 id、`inject`、槽位注册。
-- `test/client-render.test.mjs` 用 **jsdom + React 19 真渲染**设置页：模式切换 → 条件字段 →
-  必填校验 → 保存提交的 ops → 测试连接提示 → 状态卡。
+包门禁运行 **3 个 MCP 协议版本 × 7 个工具**；另以真实 Cordis、ToolRuntime、native executor 及 Schemastery 加载插件，校验七个原生 schema、调用全部七工具并卸载，验证独立 publish 与 write+publish 都作用于临时库。不会打开桌面、读取真实 profile 或安装正式插件，不能把它视为完整桌面 GUI 测试。Windows 自动查找 DSH NEXT 安装资源；其它安装方式通过 `DSH_TEST_ASAR` 指向应用的 app.asar 或 `DSH_HOST_MODULE_ROOT` 指向含宿主依赖的 node_modules。未提供可用宿主依赖的包门禁会失败。严格门禁只认可明确列名的不适用平台用例；缺渲染依赖或未分类的跳过均会失败。
 
-  这两组测试的依赖是**可选的**。从仓库克隆后它们是跳过的（18 项），想跑就本地装一次：
-
-  ```bash
-  npm i --no-save jsdom
-  (cd test/vendor/react-runtime && npm i --omit=dev)   # react@19 / react-dom@19，已 .gitignore
-  ```
-
-  装完再跑 `node --test test/*.test.mjs` 就是 138 项全过。
-
-`scripts/test-dsh-host.mjs` 必须先 `registerHooks` 把 `@deepseek-ai/` 的解析
-`parentURL` 重定向到宿主安装目录——profile 的 `node_modules/@deepseek-ai/` 只有
-`cosmokit` 与 `schemastery`，裸 node 直接 import 插件会 `ERR_MODULE_NOT_FOUND`。
-运行期不会踩这个坑，因为 `dsh-app-boot` 的 `HostResolvedRootInclude` 会兜底。
-
-**宿主 0.2.2 起还要多挂一个 executor**：`tools.execute()` 的入参变成**批**
-`{ calls: [{ id, name, arguments }], signal }`，没有 executor 时直接抛
-`ToolExecutorUnavailableError`。
+需要验证全套 Cordis/原生 executor 的开发者可另跑 `npm run test:host`，需提供含 dsh-app-boot、Cordis、native executor 的完整发行依赖。`npm run test:mcp` 为原有含回环 Obsidian 夹具的扩展协议测试；`node scripts/test-mcp.mjs --smoke` 单独运行三代协议的普通本地往返。
 
 ## 回滚
 

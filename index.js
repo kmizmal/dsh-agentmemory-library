@@ -35,6 +35,7 @@ import {
 import { BackendPool, resolveBackendSelection } from './lib/backend.mjs'
 import { createObsidianCredentials } from './lib/obsidian-credentials.mjs'
 import { makeWriteBeforeSend } from './lib/write-guard.mjs'
+import { publicSettings, publicBackendStatus, publicError, publicResultMetadata } from './lib/public-output.mjs'
 import { createApiHandler } from './lib/api.mjs'
 
 export const name = 'dsh-agentmemory-library'
@@ -161,7 +162,7 @@ export const Config = z.object({
     .string()
     .default(defaultPublishScript())
     .volatile()
-    .description('publish 脚本路径（仅本地模式）'),
+    .description('publish 脚本路径（默认插件内置 Node 索引脚本，仅本地模式）'),
   /** 单次检索/列表默认返回条数。 */
   defaultLimit: z.natural().min(1).max(50).default(10).volatile().description('检索/列表默认返回条数'),
   /** 不带 lines 时允许整篇读回的字节上限。 */
@@ -179,8 +180,7 @@ const PROMPT_SECTION_NAME = 'agentmemory-library'
 const failure = (code, message, extra = {}) => ({ ok: false, code, message, ...extra })
 
 function toFailure(e, fallbackCode = 'LIBRARY_ERROR') {
-  if (e instanceof LibraryError) return failure(e.code, e.message, e.details ? { details: e.details } : {})
-  return failure(fallbackCode, String(e?.message ?? e))
+  return { ok: false, ...publicError(e, fallbackCode), ...(e instanceof LibraryError && e.code === 'CONFIG_INVALID' ? { details: e.details } : {}) }
 }
 
 /** 作者态参数简写（defineTool 会编译成 JSON Schema）。 */
@@ -244,7 +244,7 @@ export function apply(ctx, config = {}) {
       const hit = rows.find((row) => row?.ns === SETTINGS_NS)
       value = hit?.value ?? null
     } catch (error) {
-      logger?.warn?.(`读设置表单失败（继续用 snapshot）：${error?.message ?? error}`)
+      logger?.warn?.('读设置表单失败（继续用 snapshot）')
     }
     rowCache = { at: now, value }
     return value
@@ -325,10 +325,10 @@ export function apply(ctx, config = {}) {
           tag: args.tag ?? '',
           limit,
         })
-        if (!r.total) {
-          return jsonText({ ok: true, ...where(backend), ...r, hint: `库根 ${backend.describe().root}；换更短的关键词再试` })
+        if (!r.total && !r.partial) {
+          return jsonText({ ok: true, ...where(backend), ...publicResultMetadata(r), hint: `库根 ${backend.describe().root}；换更短的关键词再试` })
         }
-        return jsonText({ ok: true, ...where(backend), ...r })
+        return jsonText({ ok: true, ...where(backend), ...publicResultMetadata(r) })
       } catch (e) {
         return jsonText(toFailure(e, 'SEARCH_FAILED'))
       }
@@ -355,9 +355,8 @@ export function apply(ctx, config = {}) {
           ok: true,
           ...where(backend),
           dir: args.dir ?? '(最近改动)',
+          ...publicResultMetadata(r),
           total: r.entries.length,
-          entries: r.entries,
-          ...(r.warning ? { ...(r.stale ? { stale: true } : {}), warning: r.warning } : {}),
         })
       } catch (e) {
         return jsonText(toFailure(e, 'LIST_FAILED'))
@@ -381,7 +380,7 @@ export function apply(ctx, config = {}) {
         const { backend, inspection } = await currentBackend()
         await backend.ensureReady()
         const r = await backend.read(args.path, { lines: args.lines, maxBytes: inspection.cfg.maxReadBytes })
-        return jsonText({ ok: true, ...where(backend), ...r })
+        return jsonText({ ok: true, ...where(backend), ...publicResultMetadata(r) })
       } catch (e) {
         return jsonText(toFailure(e, 'READ_FAILED'))
       }
@@ -404,7 +403,7 @@ export function apply(ctx, config = {}) {
       return failure(code, backend.publishNote, { mode: backend.mode })
     }
     try {
-      return await runPublish(inspection.cfg.publish.script, [], { timeoutMs: inspection.cfg.publish.timeoutMs })
+      return await runPublish(inspection.cfg.publish.script, [], { root: backend.root, timeoutMs: inspection.cfg.publish.timeoutMs })
     } catch (e) {
       return { ok: false, ...toFailure(e, 'PUBLISH_FAILED') }
     }
@@ -421,7 +420,7 @@ export function apply(ctx, config = {}) {
     const cloudTail = backend.mode === 'cloud' ? '；已写入 WebDAV（本地镜像同步更新）' : ''
     const tail = published
       ? published.ok
-        ? '；publish 已跑完（索引、服务、备份都过）'
+        ? '；publish 已完成（内置脚本只维护索引）'
         : `；publish 失败（${published.code ?? published.exitCode ?? '未知原因'}），内容检索/远端同步不受影响，` +
           (backend.publishSupported ? '稍后可单独调 library_publish 重试' : '云端模式请在库主机上跑本地 publish')
       : ''
@@ -459,13 +458,13 @@ export function apply(ctx, config = {}) {
           throw new LibraryError('BAD_MODE', `mode 只能是 overwrite / create / append，收到 ${mode}`)
         }
         // 发送前守卫：写排队期间配置变了就退役旧实例并取消本次写入（旧请求不得发往旧目标）
-        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature, resolveSignature: async (effective) => (await select(effective)).signature })
+        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature, mode: backend.mode, resolveSignature: async (effective) => (await select(effective)).signature })
         const r = await backend.write(args.path, args.content, { mode, ifMatch: args.ifMatch, beforeSend })
         const published = await maybePublish(Boolean(args.publish), backend, inspection)
         return jsonText({
           ok: true,
           ...where(backend),
-          ...r,
+          ...publicResultMetadata(r),
           ...(published ? { publish: published } : {}),
           hint: writeHint(r.changed, published, backend),
         })
@@ -498,7 +497,7 @@ export function apply(ctx, config = {}) {
         const { backend, inspection, signature } = await currentBackend()
         await backend.ensureReady()
         // 发送前守卫：同 library_write（排队期间配置变化 → 退役旧实例并取消）
-        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature, resolveSignature: async (effective) => (await select(effective)).signature })
+        const beforeSend = makeWriteBeforeSend({ currentInspection, pool, signature, mode: backend.mode, resolveSignature: async (effective) => (await select(effective)).signature })
         const r = await backend.replace(args.path, {
           oldString: args.oldString,
           newString: args.newString,
@@ -511,7 +510,7 @@ export function apply(ctx, config = {}) {
         return jsonText({
           ok: true,
           ...where(backend),
-          ...r,
+          ...publicResultMetadata(r),
           ...(published ? { publish: published } : {}),
           hint: writeHint(r.changed, published, backend),
         })
@@ -524,13 +523,13 @@ export function apply(ctx, config = {}) {
   // ── library_publish ───────────────────────────────────────────────────────
   register('library_publish', {
     description:
-      '可选收尾：重建 _索引.md / _index.json、检查 copyparty 服务健康、核对每日备份时效。' +
+      '可选收尾：内置脚本只维护当前本地库的 _索引.md / _index.json，不检查服务或备份。' +
       '写库**不需要**它（检索面每次现扫）；只有想让 Obsidian 索引页 / CLI --index、--list 的元数据' +
-      '立刻跟上时才跑，攒几处改动后一次即可。等价于手工跑 scripts/publish.sh。' +
-      '退出码 0 成功 / 1 索引失败 / 2 服务异常或备份过期。仅本地模式可用（云端真源在服务端，Obsidian 真源在 vault）。',
+      '需要更新时再运行，攒几处改动后一次即可。' +
+      '显式自定义脚本按其自身约定执行。仅本地模式可用（云端真源在服务端，Obsidian 真源在 vault）。',
     parameters: {
-      check: bool('只体检（列最近 15 分钟改动），不重建索引'),
-      noVerify: bool('跳过服务与备份检查（copyparty 没跑时）'),
+      check: bool('只读检查，不重建索引'),
+      noVerify: bool('兼容自定义脚本的 --no-verify；内置脚本不检查服务或备份'),
     },
     output: textOutput,
     async execute(args) {
@@ -546,9 +545,9 @@ export function apply(ctx, config = {}) {
         if (args.check) extra.push('--check')
         if (args.noVerify) extra.push('--no-verify')
         const r = await runPublish(inspection.cfg.publish.script, extra, {
-          timeoutMs: inspection.cfg.publish.timeoutMs,
+          root: backend.root, timeoutMs: inspection.cfg.publish.timeoutMs,
         })
-        return jsonText({ ...r, mode: backend.mode })
+        return jsonText({ ...publicResultMetadata(r), mode: backend.mode })
       } catch (e) {
         return jsonText(toFailure(e, 'PUBLISH_FAILED'))
       }
@@ -569,41 +568,15 @@ export function apply(ctx, config = {}) {
     async execute(args) {
       try {
         const inspection = currentInspection()
-        const configView = {
-          mode: inspection.cfg.mode,
-          local: {
-            configured: inspection.cfg.local.root || inspection.cfg.legacyRoot || '',
-            effective: inspection.effective?.local.root ?? null,
-            source: inspection.effective?.local.source ?? null,
-          },
-          cloud: {
-            url: inspection.cfg.cloud.url,
-            username: inspection.cfg.cloud.username,
-            passwordSet: inspection.passwordSet,
-            cacheDir: inspection.effective?.cloud.cacheDir ?? null,
-            cacheDirSource: inspection.effective?.cloud.cacheDirSource ?? null,
-            refreshTtlMs: inspection.cfg.cloud.refreshTtlMs,
-            timeoutMs: inspection.cfg.cloud.timeoutMs,
-            retries: inspection.cfg.cloud.retries,
-            insecureTls: inspection.cfg.cloud.insecureTls,
-          },
-          // 四个公开字段；独立凭据记录及签名不进入工具输出
-          obsidian: {
-            url: inspection.cfg.obsidian.url,
-            folder: inspection.cfg.obsidian.folder,
-            timeoutMs: inspection.cfg.obsidian.timeoutMs,
-            access: inspection.cfg.obsidian.access,
-          },
-          errors: inspection.errors,
-          warnings: inspection.warnings,
-        }
+        const configView = publicSettings(inspection)
+        configView.local.effective = configView.local.effectiveRoot // native status compatibility
         if (!inspection.ok) {
           return jsonText({ ok: false, code: 'CONFIG_INVALID', config: configView })
         }
         // 例外规则：不经显式 ensureReady —— status 内部自带零出站校验，
         // probe=false 时绝不发请求（obsidian 的异步 ready 由 status 自己 await）。
         const { backend } = await backendFor(inspection)
-        const status = await backend.status({ probe: Boolean(args.probe) })
+        const status = publicBackendStatus(await backend.status({ probe: Boolean(args.probe) }))
         return jsonText({ ok: true, ...status, config: configView })
       } catch (e) {
         return jsonText(toFailure(e, 'STATUS_FAILED'))
@@ -668,7 +641,7 @@ export function apply(ctx, config = {}) {
           '| `library_read` | 读一篇（返回 frontmatter + 带行号正文），可用 lines 取区间 |',
           '| `library_write` | 写库/写云端（只能落在库根内）；**写完不必** publish，检索立刻能搜到；Obsidian 模式默认只读 |',
           '| `library_replace` | 精准替换一处文本（改大文件用这个，别整份重写） |',
-          '| `library_publish` | 重建索引 + 服务健康 + 备份时效（仅本地模式） |',
+          '| `library_publish` | 重建索引（仅本地；内置脚本不检查服务或备份） |',
           '| `library_status` | 当前走哪条后端、云端连不连得上、镜像同步时间 |',
           '',
           '读的顺序：`00 总览.md` → `经验库/` → 具体主题。总览里的「一句话结论」经常直接就是答案。',
@@ -695,11 +668,11 @@ export function apply(ctx, config = {}) {
       inspection.cfg.mode === MODE_CLOUD
         ? `cloud ${effective?.cloud.host || '(未配置)'} → 镜像 ${effective?.cloud.cacheDir || '(未配置)'}`
         : inspection.cfg.mode === MODE_OBSIDIAN
-          ? `obsidian ${effective?.obsidian.origin || effective?.obsidian.url || '(未配置)'} → 子目录 ${effective?.obsidian.folder || '(未配置)'}`
+          ? `obsidian ${effective?.obsidian.origin || '(未配置)'} → 子目录 ${effective?.obsidian.folder || '(未配置)'}`
           : `local ${effective?.local.root || '(未配置)'}`
-    logger?.info?.(`ready; mode=${inspection.cfg.mode} ${whereText}`)
+    logger?.info?.(`ready; mode=${inspection.ok ? inspection.cfg.mode : '(配置无效)'} ${whereText}`)
   } catch (e) {
-    logger?.warn?.(`状态检查失败（不影响工具注册）：${e?.message ?? e}`)
+    logger?.warn?.(`状态检查失败（不影响工具注册）：${publicError(e, 'STATUS_FAILED').code}`)
   }
 }
 

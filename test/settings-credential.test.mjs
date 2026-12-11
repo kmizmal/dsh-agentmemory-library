@@ -62,7 +62,7 @@ function fakeRes() {
 
 const makeApi = (raw) => {
   const handler = createApiHandler({
-    ctx: { get: () => undefined },
+    ctx: { connection: { requestRejection: () => undefined } },
     currentInspection: () => inspectConfig(raw, { legacy: null }),
     pool: new BackendPool({ logger: () => {} }),
     logger: () => {},

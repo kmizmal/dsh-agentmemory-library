@@ -154,3 +154,50 @@ test('G6：远端文件变成空文件时镜像也要跟着变空', async () => 
   await backend.refresh({ force: true })
   assert.equal(readFileSync(join(backend.mirror, '会被清空.md'), 'utf8'), '')
 })
+
+test('配置切换：每一级 MKCOL 及条件 PUT 均在开 socket 前过闸', async () => {
+  reset()
+  const b = backendFor(dav, { refreshTtlMs: 60_000 })
+  await b.refresh()
+  const old = dav.state.requests.length, guards = []
+  await assert.rejects(() => b.write('one/two/note.md', 'note', {
+    mode: 'create',
+    beforeSend: async ({ method }) => {
+      guards.push(method)
+      if (guards.length === 2) { await Promise.resolve(); b.retire(); b.retire() }
+    },
+  }), { code: 'CLOUD_WRITE_CANCELLED' })
+  assert.deepEqual(guards, ['MKCOL', 'MKCOL'])
+  assert.deepEqual(dav.state.requests.slice(old).filter(v => /^(?:MKCOL|PUT) /.test(v)), ['MKCOL /dav/one'])
+  const after = dav.state.requests.length
+  await assert.rejects(() => b.write('other.md', 'other'), { code: 'CLOUD_WRITE_CANCELLED' })
+  assert.equal(dav.state.requests.length, after)
+})
+
+test('替换：异步发前检查取消后，远端正文及镜像不变', async () => {
+  reset()
+  dav.files.set('replace.md', Buffer.from('old'))
+  const b = backendFor(dav, { refreshTtlMs: 60_000 })
+  await b.refresh()
+  await assert.rejects(() => b.replace('replace.md', {
+    oldString: 'old', newString: 'new',
+    beforeSend: () => Promise.resolve().then(() => b.retire()),
+  }), { code: 'CLOUD_WRITE_CANCELLED' })
+  assert.equal(dav.state.puts, 0)
+  assert.equal(dav.files.get('replace.md').toString(), 'old')
+  assert.equal(readFileSync(join(b.mirror, 'replace.md'), 'utf8'), 'old')
+})
+
+test('PUT 已获 2xx 后退役：只提交一次，明确报告远端成功、本机缓存未更新', async () => {
+  reset()
+  const b = backendFor(dav, { refreshTtlMs: 60_000 })
+  await b.refresh()
+  try {
+    dav.state.onGet = () => { if (dav.state.puts) b.retire() }
+    const result = await b.write('accepted.md', 'accepted', { mode: 'create' })
+    assert.equal(result.remote.verified, true)
+    assert.equal(result.warning.code, 'CLOUD_WRITE_CACHE_NOT_UPDATED')
+    assert.equal(dav.state.puts, 1)
+    assert.equal(dav.files.get('accepted.md').toString(), 'accepted')
+  } finally { dav.state.onGet = null }
+})

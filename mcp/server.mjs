@@ -19,8 +19,9 @@
  */
 import { createInterface } from 'node:readline'
 import { BackendPool } from '../lib/backend.mjs'
-import { inspectConfig, readConfig, readLegacyFile, resolveEffective, signatureOf } from '../lib/config.mjs'
-import { configFromEnv } from '../lib/mcp-config.mjs'
+import { inspectConfig, readLegacyFile, resolveEffective, signatureOf } from '../lib/config.mjs'
+import { publicBackendStatus, publicError, publicResultMetadata } from '../lib/public-output.mjs'
+import { configFromEnv, validToolArguments } from '../lib/mcp-config.mjs'
 import { runPublish } from '../lib/publish.mjs'
 
 /** 协议版本：客户端请求的版本若在支持列表里就回声，否则用最新。 */
@@ -32,7 +33,7 @@ const SERVER_INFO = { name: 'agentmemory-library', version: '0.3.1' }
 export { configFromEnv } from '../lib/mcp-config.mjs'
 
 /** 当前生效配置 + 后端（配置坏了就抛 LibraryError，由调用方转成 MCP 错误结果）。 */
-const pool = new BackendPool({ logger: (m) => process.stderr.write(`[agentmemory-mcp] ${m}\n`) })
+const pool = new BackendPool({ logger: () => {} })
 let cached = { signature: '', backend: null, effective: null }
 
 function current() {
@@ -40,8 +41,7 @@ function current() {
   const legacy = readLegacyFile()
   const inspection = inspectConfig(raw, { legacy })
   if (!inspection.ok) {
-    const detail = inspection.errors.map((e) => `${e.label}：${e.message}`).join('；')
-    const err = new Error(`配置不完整或不合法 —— ${detail}`)
+    const err = new Error('配置不合法，请检查当前后端设置')
     err.code = 'CONFIG_INVALID'
     throw err
   }
@@ -66,7 +66,7 @@ const asText = (value) => [{ type: 'text', text: JSON.stringify(value, null, 2) 
 const fail = (code, message, extra = {}) => ({ ok: false, code, message, ...extra })
 
 function toFailure(e, fallback = 'LIBRARY_ERROR') {
-  return fail(e?.code && /^[A-Z_]+$/.test(e.code) ? e.code : fallback, String(e?.message ?? e), e?.details ? { details: e.details } : {})
+  return { ok: false, ...publicError(e, fallback) }
 }
 
 // ─── 七个工具 ────────────────────────────────────────────────────────────────
@@ -81,11 +81,12 @@ const TOOLS = [
       '云端模式下检索读的是本地镜像（结果里的 stale=true 表示这次没连上服务端）。',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         query: { type: 'string', description: '关键词，多词用空格分隔（AND 关系）' },
         tag: { type: 'string', description: '按 frontmatter 标签过滤，例如 技术/hid' },
         titlesOnly: { type: 'boolean', description: '只查标题与 frontmatter 区（用于先定位主题）' },
-        limit: { type: 'number', description: '返回条数上限（默认取插件配置）' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '返回条数上限（默认取插件配置）' },
       },
       required: ['query'],
     },
@@ -93,12 +94,12 @@ const TOOLS = [
       const { backend, effective } = current()
       await backend.ensureReady()
       const r = await backend.search(args.query, {
-        titlesOnly: Boolean(args.titlesOnly),
+        titlesOnly: args.titlesOnly === true,
         tag: args.tag ?? '',
         limit: args.limit ?? effective.defaultLimit,
       })
-      if (!r.total) return { ok: true, ...where(backend), ...r, hint: `库根 ${backend.describe().root}；换更短的关键词再试` }
-      return { ok: true, ...where(backend), ...r }
+      if (!r.total && !r.partial) return { ok: true, ...where(backend), ...publicResultMetadata(r), hint: `库根 ${backend.describe().root}；换更短的关键词再试` }
+      return { ok: true, ...where(backend), ...publicResultMetadata(r) }
     },
   },
   {
@@ -108,9 +109,10 @@ const TOOLS = [
       '不知道库里有什么时候先调它，或先读 00 总览.md。',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         dir: { type: 'string', description: '库内相对目录，例如 主题 或 经验库；留空=按 mtime 列全库最近改动' },
-        limit: { type: 'number', description: '不传 dir 时的返回条数（默认 50）' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '不传 dir 时的返回条数（默认 50）' },
       },
     },
     async run(args) {
@@ -122,8 +124,7 @@ const TOOLS = [
         ...where(backend),
         dir: args.dir ?? '(最近改动)',
         total: r.entries.length,
-        entries: r.entries,
-        ...(r.warning ? { ...(r.stale ? { stale: true } : {}), warning: r.warning } : {}),
+        ...publicResultMetadata(r),
       }
     },
   },
@@ -134,6 +135,7 @@ const TOOLS = [
       '路径可以只写文件名片段（插件会自动匹配）；大文件请用 lines 指定区间。',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         path: { type: 'string', description: '库内相对路径或文件名片段，例如 主题/copyparty 或 00 总览.md' },
         lines: { type: 'string', description: '行区间，形如 "40-90" 或 "120"' },
@@ -144,7 +146,7 @@ const TOOLS = [
       const { backend, effective } = current()
       await backend.ensureReady()
       const r = await backend.read(args.path, { lines: args.lines, maxBytes: effective.maxReadBytes })
-      return { ok: true, ...where(backend), ...r }
+      return { ok: true, ...where(backend), ...publicResultMetadata(r) }
     },
   },
   {
@@ -155,6 +157,7 @@ const TOOLS = [
       '可传 publish:true 让这一次写顺带收尾（云端模式不跑 publish，写入直接同步到 WebDAV）。',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         path: { type: 'string', description: '库内相对路径，例如 主题/新主题.md；不接受绝对路径与 ..' },
         content: { type: 'string', description: '完整文件内容（markdown 建议带 frontmatter）' },
@@ -167,18 +170,13 @@ const TOOLS = [
     async run(args) {
       const { backend, effective } = current()
       await backend.ensureReady()
-      // obsidian 后端有自己的 mode 语义（缺省按 create；overwrite/append 属更新闸拒绝；
-      // 非法值由后端报 BAD_MODE）——原样透传，入口不做枚举校验；local/cloud 保持
-      // 历史行为：缺省 overwrite + 入口层 BAD_MODE 校验。
+      // Obsidian 缺省 create，local/cloud 缺省 overwrite；枚举值已在分派前校验。
       const mode = backend.mode === 'obsidian' ? args.mode : args.mode ?? 'overwrite'
-      if (backend.mode !== 'obsidian' && !['overwrite', 'create', 'append'].includes(mode)) {
-        throw fail('BAD_MODE', `mode 只能是 overwrite / create / append，收到 ${mode}`)
-      }
       // beforeSend 传 undefined：stdio 的配置来自启动 env，进程内不会变（DSH 宿主的
       // 排队写窗口在 stdio 不存在），不存在「排队期间配置变化」要拦截。
       const r = await backend.write(args.path, args.content, { mode, ifMatch: args.ifMatch, beforeSend: undefined })
-      const published = await maybePublish(Boolean(args.publish), backend, effective)
-      return { ok: true, ...where(backend), ...r, ...(published ? { publish: published } : {}), hint: writeHint(r.changed, published, backend) }
+      const published = await maybePublish(args.publish === true, backend, effective)
+      return { ok: true, ...where(backend), ...publicResultMetadata(r), ...(published ? { publish: published } : {}), hint: writeHint(r.changed, published, backend) }
     },
   },
   {
@@ -189,12 +187,13 @@ const TOOLS = [
       '或显式传 all:true 全部替换。',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         path: { type: 'string', description: '库内相对路径，例如 经验库/Linux 与 DSH 环境踩坑.md' },
         oldString: { type: 'string', description: '要被替换的原文，必须逐字符一致（含空白/缩进/全角标点）' },
         newString: { type: 'string', description: '替换成的新文本；纯删除请传空串' },
         all: { type: 'boolean', description: '允许替换全部命中（默认 false：命中不唯一就报错）' },
-        count: { type: 'number', description: '要求命中的次数，不符则拒绝（可选，用于语义自检）' },
+        count: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: '要求命中的次数，不符则拒绝（可选，用于语义自检）' },
         ifMatch: { type: 'string', description: 'Obsidian 条件更新阶段专用；当前版本更新未开放（本地/云端忽略）' },
         publish: { type: 'boolean', description: '替换成功后顺带跑一次 library_publish（默认 false）' },
       },
@@ -207,26 +206,27 @@ const TOOLS = [
       const r = await backend.replace(args.path, {
         oldString: args.oldString,
         newString: args.newString,
-        all: Boolean(args.all),
+        all: args.all === true,
         count: args.count,
         ifMatch: args.ifMatch,
         beforeSend: undefined,
       })
-      const published = await maybePublish(Boolean(args.publish), backend, effective)
-      return { ok: true, ...where(backend), ...r, ...(published ? { publish: published } : {}), hint: writeHint(r.changed, published, backend) }
+      const published = await maybePublish(args.publish === true, backend, effective)
+      return { ok: true, ...where(backend), ...publicResultMetadata(r), ...(published ? { publish: published } : {}), hint: writeHint(r.changed, published, backend) }
     },
   },
   {
     name: 'library_publish',
     description:
-      '重建 _索引.md / _index.json、检查 copyparty 服务健康、核对每日备份时效。写库不需要它；' +
-      '只有想让 Obsidian 索引页 / CLI 元数据立刻跟上时才跑。退出码 0 成功 / 1 索引失败 / 2 服务异常或备份过期。' +
+      '内置入口只重建当前本地库的 _索引.md 与 _index.json，不检查远程服务或备份。写库不需要它；' +
+      '只有想让 Obsidian 索引页 / CLI 元数据立刻跟上时才跑。可显式配置其他本地维护脚本。' +
       '仅本地模式可用（云端真源在服务端，Obsidian 真源在 vault）。',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
-        check: { type: 'boolean', description: '只体检（列最近 15 分钟改动），不重建索引' },
-        noVerify: { type: 'boolean', description: '跳过服务与备份检查（copyparty 没跑时）' },
+        check: { type: 'boolean', description: '只读检查，不重建索引' },
+        noVerify: { type: 'boolean', description: '兼容旧脚本的 --no-verify；内置入口不检查服务或备份' },
       },
     },
     async run(args) {
@@ -240,7 +240,7 @@ const TOOLS = [
       const extra = []
       if (args.check) extra.push('--check')
       if (args.noVerify) extra.push('--no-verify')
-      return { ...(await runPublish(effective.publish.script, extra, { timeoutMs: effective.publish.timeoutMs })), mode: backend.mode }
+      return { ...(await runPublish(effective.publish.script, extra, { root: backend.describe().root, timeoutMs: effective.publish.timeoutMs })), mode: backend.mode }
     },
   },
   {
@@ -251,11 +251,12 @@ const TOOLS = [
       'Obsidian 只读探测），probe=false 恒零出站。',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: { probe: { type: 'boolean', description: '真的发一次探活：云端 PROPFIND / Obsidian 只读探测（默认 false，不出站）' } },
     },
     async run(args) {
       const { backend } = current()
-      return { ok: true, ...(await backend.status({ probe: Boolean(args.probe) })) }
+      return { ok: true, ...publicBackendStatus(await backend.status({ probe: args.probe === true })) }
     },
   },
 ]
@@ -267,7 +268,7 @@ async function maybePublish(flag, backend, effective) {
     return fail(code, backend.publishNote, { mode: backend.mode })
   }
   try {
-    return await runPublish(effective.publish.script, [], { timeoutMs: effective.publish.timeoutMs })
+    return await runPublish(effective.publish.script, [], { root: backend.describe().root, timeoutMs: effective.publish.timeoutMs })
   } catch (e) {
     return { ok: false, ...toFailure(e, 'PUBLISH_FAILED') }
   }
@@ -280,21 +281,32 @@ const writeHint = (changed, published, backend) => {
 }
 
 // ─── JSON-RPC 分发 ───────────────────────────────────────────────────────────
+let protocol = null
+let initialized = false
+const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } })
 async function handle(msg) {
+  if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' ||
+      (Object.hasOwn(msg, 'id') && typeof msg.id !== 'string' && !Number.isSafeInteger(msg.id))) {
+    return rpcError(null, -32600, 'invalid request')
+  }
   const { id, method, params } = msg
   // 通知类消息（没有 id）不回包，只处理副作用
   if (id === undefined) {
-    if (method === 'notifications/initialized') process.stderr.write('[agentmemory-mcp] client initialized\n')
+    if (method === 'notifications/initialized' && protocol) initialized = true
     return null
   }
+  if (!initialized && !['initialize', 'ping'].includes(method)) return rpcError(id, -32002, 'server not initialized')
   switch (method) {
     case 'initialize': {
+      if (protocol) return rpcError(id, -32600, 'already initialized')
       const asked = params?.protocolVersion
+      if (typeof asked !== 'string') return rpcError(id, -32602, 'protocolVersion must be a string')
+      protocol = SUPPORTED_PROTOCOLS.includes(asked) ? asked : LATEST_PROTOCOL
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: SUPPORTED_PROTOCOLS.includes(asked) ? asked : LATEST_PROTOCOL,
+          protocolVersion: protocol,
           capabilities: { tools: { listChanged: false } },
           serverInfo: SERVER_INFO,
           instructions:
@@ -309,12 +321,14 @@ async function handle(msg) {
       return { jsonrpc: '2.0', id, result: { tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) } }
     case 'tools/call': {
       const tool = TOOLS.find((t) => t.name === params?.name)
-      if (!tool) return { jsonrpc: '2.0', id, error: { code: -32602, message: `unknown tool: ${params?.name}` } }
+      if (!tool) return rpcError(id, -32602, 'unknown tool')
+      const args = Object.hasOwn(params, 'arguments') ? params.arguments : {}
+      if (!validToolArguments(tool.inputSchema, args)) return rpcError(id, -32602, 'arguments do not match tool inputSchema')
       try {
-        const value = await tool.run(params.arguments ?? {})
+        const value = await tool.run(args)
         // 工具级失败（ok:false）也走正常结果，只标 isError —— 模型能看到 code 与原因
         const isError = value?.ok === false
-        return { jsonrpc: '2.0', id, result: { content: asText(value), isError, ...(isError ? {} : { structuredContent: value }) } }
+        return { jsonrpc: '2.0', id, result: { content: asText(value), isError, ...(!isError && protocol === '2025-06-18' ? { structuredContent: value } : {}) } }
       } catch (e) {
         return { jsonrpc: '2.0', id, result: { content: asText(toFailure(e)), isError: true } }
       }
@@ -324,7 +338,7 @@ async function handle(msg) {
     case 'prompts/list':
       return { jsonrpc: '2.0', id, result: { prompts: [] } }
     default:
-      return { jsonrpc: '2.0', id, error: { code: -32601, message: `method not found: ${method}` } }
+      return { jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } }
   }
 }
 
@@ -352,7 +366,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line)
       const reply = await handle(msg)
       if (reply) send(reply)
     } catch (e) {
-      send({ jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32603, message: String(e?.message ?? e) } })
+      send({ jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32603, message: 'internal error' } })
     }
   })
 })

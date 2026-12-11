@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { inspectConfig, resolveEffective } from '../lib/config.mjs'
-import { configFromEnv } from '../lib/mcp-config.mjs'
+import { configFromEnv, validToolArguments } from '../lib/mcp-config.mjs'
 
 const env = (extra = {}) => ({ ...extra })
 
@@ -28,7 +28,7 @@ test('G9：configFromEnv 只构造原始配置，不预先归一化', () => {
 
 test('G9：没配环境变量时仍落到默认脚本（不回归）', () => {
   const inspection = inspectConfig(configFromEnv(env({})), { legacy: null, env: {} })
-  assert.ok(inspection.effective.publish.script.endsWith('publish.sh'))
+  assert.ok(inspection.effective.publish.script.endsWith('publish.mjs'))
   assert.ok(inspection.effective.publish.script.includes('agentmemory-library'))
 })
 
@@ -60,4 +60,17 @@ test('G5：环境变量里的密码原子绑定到同一份快照的地址/账�
   const inspection = inspectConfig(raw, { legacy: null, env: {} })
   assert.equal(inspection.ok, true, JSON.stringify(inspection.errors))
   assert.equal(inspection.effective.cloud.passwordBinding, 'bound')
+})
+
+
+test('MCP descriptor validation rejects wrong types before touching any backend', () => {
+  const schema = { type: 'object', additionalProperties:false, required:['s'],properties:{
+    s:{type:'string',enum:['a','b']}, flag:{type:'boolean'}, n:{type:'integer',minimum:1,maximum:200}
+  }}
+  assert.equal(validToolArguments(schema,{s:'a',n:1,flag:false}),true)
+  assert.equal(validToolArguments(schema,{s:'b',n:200}),true)
+  for(const args of [null, [], {}, {s:0}, {s:'c'}, {s:'a',flag:'false'}, {s:'a',n:1.5},
+    {s:'a',n:0}, {s:'a',n:201}, {s:'a',n:'1'}, {s:'a',unused:false}]) {
+    assert.equal(validToolArguments(schema,args),false)
+  }
 })

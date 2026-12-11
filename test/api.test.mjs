@@ -70,7 +70,7 @@ const inspectionOf = (raw, opts = {}) => inspectConfig(raw, { legacy: null, ...o
 
 const makeApi = (
   raw,
-  { pool = new BackendPool({ logger: () => {} }), ctx = { get: () => undefined }, readLegacy = () => null } = {},
+  { pool = new BackendPool({ logger: () => {} }), ctx = { connection: { requestRejection: () => undefined } }, readLegacy = () => null } = {},
 ) => {
   let current = raw
   const api = createApiHandler({
@@ -251,7 +251,7 @@ test('status never echoes an environment URL that failed validation', async () =
     obsidian: { url: 'https://127.0.0.1:27124', folder: 'AgentMemory', timeoutMs: 8000, access: 'read' },
   }
   const handler = createApiHandler({
-    ctx: { get: () => undefined },
+    ctx: { connection: { requestRejection: () => undefined } },
     env,
     pool: new BackendPool({ logger: () => {} }),
     logger: () => {},
@@ -281,7 +281,7 @@ test('environment-provided address variants stay saveable and are projected norm
   ]
   for (const [env, expected] of cases) {
     const handler = createApiHandler({
-      ctx: { get: () => undefined },
+      ctx: { connection: { requestRejection: () => undefined } },
       env,
       pool: new BackendPool({ logger: () => {} }),
       logger: () => {},
@@ -306,7 +306,7 @@ test('validate-obsidian refuses page values for environment-provided fields', as
   const env = { AGENTMEMORY_OBSIDIAN_URL: 'https://127.0.0.1:27124', AGENTMEMORY_OBSIDIAN_FOLDER: 'EnvFolder' }
   const raw = { mode: MODE_OBSIDIAN, obsidian: { url: 'https://127.0.0.1:1', folder: 'PageFolder', timeoutMs: 8000, access: 'read' } }
   const handler = createApiHandler({
-    ctx: { get: () => undefined },
+    ctx: { connection: { requestRejection: () => undefined } },
     env,
     pool: new BackendPool({ logger: () => {} }),
     logger: () => {},
@@ -342,7 +342,7 @@ test('credential rebind guard uses the normalized mode', async () => {
     cloud: { url: dav.url, username: 'tester', password: 'secret', passwordFor: { url: dav.url, username: 'tester' } },
   }
   const handler = createApiHandler({
-    ctx: { get: () => undefined },
+    ctx: { connection: { requestRejection: () => undefined } },
     pool: new BackendPool({ logger: () => {} }),
     logger: () => {},
     readLegacy: () => null,
@@ -443,14 +443,14 @@ test('status：配置不完整时返回字段级错误（HTTP 仍是 200，前�
   )
 })
 
-test('test：本地模式目录存在 → 可读可写；不存在 → LIBRARY_ROOT_MISSING', async () => {
+test('test：本地模式目录存在 → 可读，写入未测试；不存在 → LIBRARY_ROOT_MISSING', async () => {
   const h = makeApi({ mode: 'local', root: localDir })
   const ok = await h.call(
     fakeReq({ method: 'POST', url: '/api/agentmemory-library/test', body: { mode: 'local', local: { root: localDir } } }),
   )
   assert.equal(ok.body.ok, true)
   assert.equal(ok.body.read, true)
-  assert.equal(ok.body.write, true)
+  assert.equal(ok.body.write, null)
 
   const missing = await h.call(
     fakeReq({
@@ -584,14 +584,16 @@ test('坏 JSON body → 400（不再静默用已保存配置"测通了"）', asy
 test('/legacy：只回 passwordSet，绝不回明文密码', async () => {
   const legacy = { path: '/tmp/x.json', url: 'https://dav/x/', username: 'u', password: 'SECRET', localRoot: '/l', insecureTls: false }
   const h = makeApi({ mode: 'local', root: localDir }, { readLegacy: () => legacy })
+  legacy.url += '?token=SECRET'
   const res = await h.call(fakeReq({ url: '/api/agentmemory-library/legacy?secret=1' }))
   assert.equal(res.statusCode, 200)
   assert.equal(res.body.passwordSet, true)
   assert.equal(res.body.password, undefined, '历史密码不能回到浏览器')
+  assert.equal(res.body.url, '')
   assert.equal(JSON.stringify(res.body).includes('SECRET'), false)
 })
 
-test('没有信任栅栏时（strict 同源）：缺 Origin/Referer 的请求被拒', async () => {
+test('已认证但缺 Origin/Referer 的浏览器请求被拒', async () => {
   const h = makeApi({ mode: 'local', root: localDir })
   const res = await h.call(
     fakeReq({ url: '/api/agentmemory-library/status', headers: { origin: '', referer: '' } }),
@@ -804,4 +806,35 @@ test('publishUnsupportedPreservesWrite（后端层等价断言）：obsidian 无
     restore()
     await fx.close()
   }
+})
+test('host service is required; normal settings GET passes the original request to the live host service', async () => {
+  const request = () => fakeReq({ url: '/api/agentmemory-library/status' })
+  for (const decision of [false, null, Promise.resolve(undefined)]) {
+    const h = makeApi({ root: work }, { ctx: { connection: { requestRejection: () => decision } } })
+    assert.equal((await h.call(request())).statusCode, 403)
+  }
+  const missing = makeApi({ root: work }, { ctx: {} })
+  assert.equal((await missing.call(request())).body.code, 'HOST_AUTH_UNAVAILABLE')
+  const req = request()
+  const h = makeApi({ root: work }, { ctx: { connection: { requestRejection: input => { assert.equal(input, req) } } } })
+  assert.equal((await h.call(req)).body.ok, true)
+})
+
+test('Chinese directory name survives split UTF-8 bytes and local probe does not claim write success', async () => {
+  const { mkdirSync } = await import('node:fs')
+  const root = join(work, '中文目录')
+  mkdirSync(root)
+  const data = Buffer.from(JSON.stringify({ mode: 'local', local: { root } }))
+  const cut = data.indexOf(Buffer.from('中')) + 1
+  const req = Readable.from([data.subarray(0,cut), data.subarray(cut)])
+  Object.assign(req, { method: 'POST', url: '/api/agentmemory-library/test', headers: { host: 'localhost', origin: 'http://localhost' } })
+  const { body } = await makeApi({ root }).call(req)
+  assert.deepEqual([body.ok, body.path, body.read, body.write], [true, root, true, null])
+})
+
+test('oversized normal draft gets an HTTP 413 response', async () => {
+  const req = fakeReq({ method: 'POST', url: '/api/agentmemory-library/test', body: { padding: 'x'.repeat(1_000_000) } })
+  const res = await makeApi({ root: work }).call(req)
+  assert.equal(res.statusCode, 413)
+  assert.equal(res.body.code, 'BODY_TOO_LARGE')
 })

@@ -44,6 +44,10 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
     stripEtag: false,
     /** 只让 PUT 响应不带 ETag（PROPFIND 照常给）：逼客户端自己现查版本 */
     stripPutEtag: false,
+    // Optional deterministic barriers/GET metadata for transaction and version tests.
+    onGet: null,
+    stripGetEtag: false,
+    getEtagOverride: null,
     /** 每次 PUT 记录协商头，供「条件写真的发出去了」的断言用 */
     putChecks: [],
     /** 非空时要求这个密码（模拟轮换密码后旧凭据失效） */
@@ -202,6 +206,8 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
 
     if (method === 'GET') {
       state.gets += 1
+      const status = await state.onGet?.(rel)
+      if (status) { res.writeHead(status); res.end(); return }
       if (state.pendingGetFail > 0) {
         state.pendingGetFail -= 1
         res.writeHead(403)
@@ -218,7 +224,7 @@ export async function startFakeDav({ user = 'tester', pass = 'secret', prefix = 
       // stripEtag / stripPutEtag 只影响「按需制造缺版本」的场景，别默认剥掉。
       res.writeHead(200, {
         'content-type': 'text/markdown; charset=utf-8',
-        ...(state.stripEtag ? {} : { etag: `"${buf.length}-${hash(buf)}"` }),
+        ...(state.stripEtag || state.stripGetEtag ? {} : { etag: state.getEtagOverride ?? `"${buf.length}-${hash(buf)}"` }),
       })
       res.end(buf)
       return

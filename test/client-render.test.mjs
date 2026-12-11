@@ -26,7 +26,7 @@ let sharedDom = null
 
 try {
   ;({ JSDOM } = await import('jsdom'))
-  if (JSDOM && existsSync(vendorPkg)) {
+  if (JSDOM) {
     // react-dom 在 import 时就会探测 window/document（canUseDOM），所以必须在
     // require 之前把 jsdom 挂到全局，并且整个文件共用同一个 window。
     sharedDom = new JSDOM('<!doctype html><html><head></head><body></body></html>', {
@@ -41,7 +41,8 @@ try {
       /* Node 自带 navigator，改不动就算了 */
     }
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    const requireVendor = createRequire(vendorPkg)
+    let requireVendor = createRequire(import.meta.url)
+    try { requireVendor.resolve('react'); requireVendor.resolve('react-dom/client') } catch { if (existsSync(vendorPkg)) requireVendor = createRequire(vendorPkg) }
     React = requireVendor('react')
     ;({ createRoot } = requireVendor('react-dom/client'))
     act = React.act
@@ -50,6 +51,7 @@ try {
   React = null
 }
 const enabled = Boolean(JSDOM && React && createRoot && act && sharedDom)
+if (!enabled && process.env.REQUIRE_RENDER_TESTS === '1') throw Error('设置页验收需要 jsdom、react 和 react-dom；请安装项目测试依赖')
 const it = (name, fn) => (enabled ? test(name, fn) : test(name, { skip: '需要 jsdom + test/vendor/react-runtime' }, fn))
 
 const source = readFileSync(join(here, '..', 'client.js'), 'utf8')
@@ -464,6 +466,11 @@ it('填好云端字段保存：提交 mode/url/username/password，并给出成�
   await type(win, usernameInput, 'zmal')
   await type(win, passwordInput, 'app-password')
 
+  await click(win, byText(win, '[data-aml-btn]', '测试连接'))
+  const cloudDraft = JSON.parse(calls.fetch.find(call => call.path.endsWith('/test')).init.body)
+  assert.deepEqual(Object.keys(cloudDraft).sort(), ['cloud','mode','write'])
+  assert.equal(cloudDraft.cloud.url, 'https://dav.example.com/lib/')
+
   await click(win, byText(win, '[data-aml-btn]', '保存设置'))
   assert.equal(calls.mutate.length, 1, '应该提交一次')
   const ops = calls.mutate[0].ops
@@ -489,7 +496,7 @@ it('测试连接：把草稿值发给 /test，展示延迟；失败时展示 cod
   assert.match(ok.win.document.body.textContent, /连接成功：读取 ✓/)
   assert.match(ok.win.document.body.textContent, /12ms/)
   const testCall = ok.calls.fetch.find((call) => call.path.startsWith('/api/agentmemory-library/test'))
-  assert.equal(JSON.parse(testCall.init.body).mode, 'local')
+  assert.deepEqual(Object.keys(JSON.parse(testCall.init.body)).sort(), ['local','mode'])
   await act(async () => root.unmount())
 
   const bad = setup({ testResult: { ok: false, code: 'CLOUD_AUTH_FAILED', message: 'WebDAV 认证失败（401）' } })
@@ -833,7 +840,7 @@ it('Obsidian 校验：非法 url / 非法 folder 报字段级错误；合法后�
   const body = JSON.parse(testCall.init.body)
   assert.equal(body.mode, 'obsidian')
   assert.deepEqual(body.obsidian, { url: 'https://[::1]:27124', folder: 'AgentMemory', timeoutMs: 30000, access: 'create' })
-  assert.equal(body.write, false, 'Obsidian 不做写探针')
+  assert.deepEqual(Object.keys(body).sort(), ['mode','obsidian'], 'Obsidian 不发送非当前模式字段或 WebDAV 写探针')
   await act(async () => root.unmount())
 })
 

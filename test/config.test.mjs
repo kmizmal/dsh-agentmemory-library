@@ -4,6 +4,8 @@
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { publicSettings, publicBackendStatus, publicError, publicResultMetadata } from '../lib/public-output.mjs'
 import {
   DEFAULT_CLOUD,
   MODE_CLOUD,
@@ -496,4 +498,50 @@ test('密码绑定：可选对象缺省成 {} 时按「没有绑定」处理，�
     'PASSWORD_BINDING_UNKNOWN',
     '没有绑定要提示「不知属于谁」（fail closed），而不是含糊地报换了目标',
   )
+})
+
+test('default publish uses the bundled portable driver, explicit configuration is not replaced', () => {
+  const script = fileURLToPath(new URL('../skills/agentmemory-library/scripts/publish.mjs', import.meta.url))
+  assert.equal(readConfig({}).publish.script, script)
+  assert.equal(readConfig({ publishScript: 'explicit-script.sh' }).publish.script, 'explicit-script.sh')
+})
+
+test('public settings redact invalid active, inactive and formerly bound addresses', () => {
+  const marker = 'fixture-private-marker'
+  const cloud = { url: 'https://dav.invalid/vault/?key=' + marker, username: 'test', password: marker,
+    passwordFor: { url: 'https://dav.invalid/old/?key=' + marker, username: 'test' } }
+  for (const mode of ['cloud','local','obsidian']) {
+    const inspection = inspectConfig({ mode, cloud, obsidian: { url: 'https://127.0.0.1:27124/#' + marker } }, { env: {}, legacy: null })
+    const config = publicSettings(inspection)
+    assert.equal(config.cloud.url, '')
+    assert.equal(config.cloud.passwordSet, true)
+    assert.equal(config.obsidian.url, '')
+    assert.equal(JSON.stringify(config).includes(marker), false)
+  }
+  assert.equal(publicSettings(inspectConfig({ mode: marker }, { env: {}, legacy: null })).mode, null)
+})
+
+test('public diagnostics keep known codes/counts without handling note bodies as credentials', () => {
+  const marker = 'fixture-private-marker'
+  const error = { code:'CLOUD_TIMEOUT', message:marker }
+  assert.deepEqual(publicError({ code:marker, message:marker }), publicError(null))
+  assert.equal(publicError(error).code, 'CLOUD_TIMEOUT')
+  const view = publicBackendStatus({ mode:'cloud', url:'https://dav.invalid/vault/#' + marker,
+    lastError:error, warning:error, stats:{ checked:2, failed:[error] }, probe:{ ok:false, ...error } })
+  assert.equal(view.stats.checked, 2)
+  assert.equal(view.lastError.code, 'CLOUD_TIMEOUT')
+  assert.equal(JSON.stringify(view).includes(marker), false)
+  const result = publicResultMetadata({ content:marker, warning:error })
+  assert.equal(result.content, marker)
+  assert.notEqual(result.warning.message, marker)
+})
+
+test('local status projection preserves partial enumeration and separates access hint from tested writes', () => {
+  const view = publicBackendStatus({mode:'local', partial:true, files:3, warning:'目录未能完整枚举，统计仅包含已确认的条目。',
+    probe:{ ok:false, read:null, readScope:'directory-enumeration', partial:true, write:null, writeTested:false, writeAccessHint:true }})
+  assert.equal(view.partial,true)
+  assert.equal(view.probe.read,null)
+  assert.equal(view.probe.write,null)
+  assert.equal(view.probe.writeTested,false)
+  assert.match(view.warning,/未能完整枚举/)
 })

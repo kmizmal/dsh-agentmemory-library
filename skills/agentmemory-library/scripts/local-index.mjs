@@ -1,4 +1,4 @@
-import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, rmdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, posix } from 'node:path'
 import { indexNames, isMarkdown, localRoot, metadata, walk } from './local-library.mjs'
 
@@ -8,7 +8,22 @@ function checkOutputs(root) {
     if (st && !st.isFile()) throw new Error(`索引目标不是普通文件：${name}`)
   }
 }
-export function rebuildIndex(root) {
+// All bundled index entrypoints (publish/sync/upload) share this lock; keep the
+// optional readback inside it so that it verifies this generation.
+export function rebuildIndex(root, verify) {
+  const lock = join(root, '.agentmemory-publish.lock')
+  try { mkdirSync(lock, {mode:0o700}) } catch (e) {
+    if (e.code === 'EEXIST') throw new Error('另一项维护持有发布锁；如进程异常退出，请确认无维护任务后再删除：' + lock)
+    throw e
+  }
+  try {
+    const result = generate(root)
+    verify?.(result)
+    return result
+  } finally { rmdirSync(lock) }
+}
+
+function generate(root) {
   checkOutputs(root)
   const files = [], dirs = Object.create(null)
   for (const { path, abs } of walk(root)) {

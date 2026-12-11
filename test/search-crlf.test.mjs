@@ -39,7 +39,7 @@ test('G7：CRLF 文档在检索结果里带摘要与标签', () => {
   }
 })
 
-test('G8：titlesOnly 的 matchCount / matches 只来自 frontmatter 范围', () => {
+test('G8：titlesOnly 的证据限 frontmatter 和 H1，不包含普通正文', () => {
   const docs = [
     {
       path: '有标题命中.md',
@@ -48,12 +48,9 @@ test('G8：titlesOnly 的 matchCount / matches 只来自 frontmatter 范围', ()
     { path: '只有正文命中.md', content: '---\nsummary: 别的\n---\n# 别的\n\n部署检查只出现在正文' },
   ]
   const result = searchDocuments(docs, '部署检查', { titlesOnly: true })
-  assert.equal(result.total, 1, '只有 frontmatter 命中的文档才算标题命中')
+  assert.equal(result.total, 1, '匹配必须来自标题范围')
   const hit = result.hits[0]
   assert.equal(hit.path, '有标题命中.md')
-  for (const line of hit.matches) {
-    assert.ok(line.line <= 3, `预览行 ${line.line} 落在正文里，不是标题证据`)
-    assert.ok(!line.text.includes('正文也提到'), '预览不许取正文行')
-  }
-  assert.ok(hit.matchCount <= 3)
+  assert.deepEqual(hit.matches.map(m => m.line), [2, 5])
+  assert.equal(hit.matchCount, 2)
 })

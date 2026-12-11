@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -80,4 +80,25 @@ test('replace 同样在缺版本时现查，不会退化成无条件的整篇覆
   } finally {
     dav.state.stripPutEtag = false
   }
+})
+
+test('枚举与 GET 版本不同时只发布同次 GET 版本；无 GET ETag 必须重新下载', async () => {
+  dav.files.clear()
+  dav.files.set('v.md', Buffer.from('cached'))
+  const mirror = nextMirror(), b = backendFor(dav, mirror)
+  const meta = () => JSON.parse(readFileSync(join(mirror, '.dsh-mirror.json'), 'utf8')).files['v.md']
+  try {
+    dav.state.getEtagOverride = '"get-only"'
+    await b.refresh()
+    assert.equal(meta().etag, '"get-only"')
+    dav.state.stripGetEtag = true
+    let before = dav.state.gets
+    await b.refresh()
+    assert.ok(dav.state.gets > before)
+    assert.equal(meta().etag, '')
+    before = dav.state.gets
+    await b.refresh()
+    assert.ok(dav.state.gets > before)
+    assert.equal(meta().etag, '')
+  } finally { dav.state.getEtagOverride = null; dav.state.stripGetEtag = false }
 })

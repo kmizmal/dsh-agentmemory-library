@@ -16,7 +16,12 @@
     "lib",
     "docs",
     "mcp",
-    "README.md"
+    "README.md",
+    "skills/agentmemory-library/scripts/publish.mjs",
+    "skills/agentmemory-library/scripts/local-index.mjs",
+    "skills/agentmemory-library/scripts/local-library.mjs",
+    "skills/agentmemory-library/SKILL.md",
+    "skills/agentmemory-library/references"
   ],
   "engines": {
     "node": ">=24.0.0",
@@ -49,7 +54,10 @@
     "test": "node --test test/*.test.mjs",
     "check": "node scripts/check.mjs",
     "test:host": "node scripts/test-dsh-host.mjs",
-    "test:mcp": "node scripts/test-mcp.mjs"
+    "test:mcp": "node scripts/test-mcp.mjs",
+    "test:package": "node scripts/check.mjs --package",
+    "test:release": "node scripts/check.mjs --release",
+    "test:acceptance": "node scripts/check.mjs --acceptance"
   },
   "keywords": [
     "dsh-plugin",
@@ -67,5 +75,10 @@
   "homepage": "https://github.com/kmizmal/dsh-agentmemory-library#readme",
   "bugs": {
     "url": "https://github.com/kmizmal/dsh-agentmemory-library/issues"
+  },
+  "devDependencies": {
+    "jsdom": "31.0.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   }
 }

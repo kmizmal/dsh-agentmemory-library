@@ -12,7 +12,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, test } from 'node:test'
-import { BackendPool, createBackend } from '../lib/backend.mjs'
+import { CloudBackend } from '../lib/cloud.mjs'
+import { startFakeDav } from './helpers/fake-dav.mjs'
+import { BackendPool, createBackend, LocalBackend } from '../lib/backend.mjs'
 import { MODE_OBSIDIAN, readConfig, resolveEffective, signatureOf } from '../lib/config.mjs'
 import { ObsidianBackend } from '../lib/obsidian.mjs'
 import { ALLOW_HTTP_ENV, TOKEN_ENV, TOKEN_ORIGIN_ENV } from '../lib/obsidian-config.mjs'
@@ -484,6 +486,8 @@ test('read 四分支 + lines/maxBytes 与本地一致 + 上游无版本时不发
 
     // 3) 歧义（候选路径已在 respectsScopeAndExactMatch 里验证）
     await assert.rejects(() => backend.read('踩坑'), codeIs('AMBIGUOUS_PATH'))
+    await assert.rejects(() => backend.read('踩坑.md'), e =>
+      e.code === 'AMBIGUOUS_PATH' && e.details.candidates.includes('主题/踩坑.md') && e.details.candidates.includes('经验库/踩坑.md'))
 
     // 4) 不存在
     await assert.rejects(() => backend.read('完全不存在zzz'), codeIs('FILE_NOT_FOUND'))
@@ -515,4 +519,59 @@ test('read 四分支 + lines/maxBytes 与本地一致 + 上游无版本时不发
     await fx.close()
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('查询契约：Obsidian 文件名、无元数据 H1、列表排序/limit 与正文预览', async () => {
+  const fx = await makeFixture(new Map([
+    [FOLDER + '/notes/b.md', '第一行\n# 议程\n正文才有'],
+    [FOLDER + '/notes/a.md', '# 开始'],
+    [FOLDER + '/notes/c.md', '# 结尾'],
+  ]))
+  try {
+    const backend = injectedBackend(fx)
+    const result = await backend.search('议程', {titlesOnly:true})
+    assert.equal(result.total, 1)
+    assert.deepEqual(result.hits[0].matches, [{line:2, text:'# 议程'}])
+    assert.equal((await backend.search('正文才有', {titlesOnly:true})).total, 0)
+    assert.deepEqual((await backend.search('b.md', {titlesOnly:true})).hits[0].matches, [])
+    const before = fx.state.requests.length
+    const list = await backend.list('notes', {limit:1})
+    assert.deepEqual(list.entries.map(e => e.path), ['notes/a.md'])
+    assert.equal(list.entries[0].title, '开始')
+    assert.equal(fx.state.requests.length - before, 2, '只取目录清单和选中笔记')
+  } finally { await fx.close() }
+})
+
+test('查询契约：本地、WebDAV 镜像、Obsidian 同一组检索/目录/歧义/精确读取', async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'aml-parity-three-'))
+  t.after(() => fs.rmSync(parent, {recursive:true, force:true}))
+  const local = path.join(parent, 'vault'), mirror = path.join(parent, 'mirror')
+  const files = [['a/note.md', '# 周记\r\n会议内容'], ['a/agenda.md', '# 工单\r\n会议内容'], ['b/note.md', '# 周记\r\n正文']]
+  const dav = await startFakeDav()
+  t.after(() => dav.close())
+  for (const [rel,content] of files) {
+    fs.mkdirSync(path.dirname(path.join(local,rel)), {recursive:true})
+    fs.writeFileSync(path.join(local,rel),content)
+    dav.files.set(rel, Buffer.from(content))
+  }
+  const obs = await makeFixture(new Map(files.map(([rel,content])=>[FOLDER+'/'+rel,content])))
+  t.after(() => obs.close())
+  const localBackend = new LocalBackend({local:{root:local}})
+  const cloud = new CloudBackend(resolveEffective(readConfig({mode:'cloud',cloud:{
+    url:dav.url, username:'tester', password:'secret', cacheDir:mirror, refreshTtlMs:60000, retries:0,
+  }}), {env:{},legacy:null}))
+  const observed = []
+  for (const backend of [localBackend, cloud, injectedBackend(obs)]) {
+    const titles = await backend.search('周记', {titlesOnly:true})
+    const listing = await backend.list('a', {limit:1})
+    await assert.rejects(() => backend.read('note.md'), e=>e.code==='AMBIGUOUS_PATH' &&
+      e.details.candidates.join('|')==='a/note.md|b/note.md')
+    const exact = await backend.read('a/note.md', {lines:'2-2'})
+    observed.push({hits:titles.hits,paths:listing.entries.map(e=>e.path),title:listing.entries[0].title,
+      path:exact.path,content:exact.content})
+  }
+  assert.deepEqual(observed[0], observed[1])
+  assert.deepEqual(observed[1], observed[2])
+  assert.deepEqual(observed[0].paths,['a/agenda.md'])
+  assert.match(observed[0].content,/会议内容/)
 })

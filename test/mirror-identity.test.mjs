@@ -7,7 +7,12 @@
  * 3) 身份不匹配 / 非空且无清单的目录一律拒绝接管（保留原样），401/403 不再降级读缓存。
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { promisify } from 'node:util'
+import { LocalBackend } from '../lib/backend.mjs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -362,4 +367,119 @@ test('PUT 已 2xx、回读 403 → CLOUD_WRITE_UNVERIFIED 并提示可能已写�
       /PUT 已经拿到 2xx/.test(error.message) &&
       /不要盲目重试/.test(error.message),
   )
+})
+
+test('另一进程先发布不同身份的快照：迟到的 GET 不会写入已变更归属的目录', { timeout: 10000 }, async () => {
+  reset()
+  const mirror = join(nextDir(), 'shared')
+  const late = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }))
+  const other = await startFakeDav()
+  const started = Promise.withResolvers(), release = Promise.withResolvers()
+  let pending
+  try {
+    dav.files.set('first.md', Buffer.from('first'))
+    other.files.set('second.md', Buffer.from('second'))
+    dav.state.onGet = async () => { started.resolve(); await release.promise }
+    pending = late.refresh()
+    await started.promise
+    const code = 'const {CloudBackend}=await import(process.argv[1]);await new CloudBackend(JSON.parse(process.argv[2])).refresh()'
+    const args = ['--input-type=module','-e',code,new URL('../lib/cloud.mjs', import.meta.url).href,
+      JSON.stringify(effectiveFor(other, { cacheDir: mirror }))]
+    await promisify(execFile)(process.execPath, args, { timeout: 5000, windowsHide: true })
+    const published = readFileSync(join(mirror,'.dsh-mirror.json'),'utf8')
+    release.resolve()
+    await assert.rejects(pending, { code: 'MIRROR_IDENTITY_MISMATCH' })
+    assert.deepEqual(readdirSync(mirror).sort(), ['.dsh-mirror.json', 'second.md'])
+    assert.equal(readFileSync(join(mirror,'.dsh-mirror.json'),'utf8'), published)
+    assert.equal(readFileSync(join(mirror,'second.md'),'utf8'), 'second')
+  } finally { release.resolve(); await pending?.catch(() => {}); dav.state.onGet = null; await other.close() }
+})
+
+test('快照发布失败（清单位置不可写）：恢复本轮新增文件，不推进同步时间', async () => {
+  reset()
+  dav.files.set('folder/sub/note.md', Buffer.from('sample'))
+  const mirror = join(nextDir(), 'mirror')
+  mkdirSync(join(mirror, '.dsh-mirror.json'), { recursive: true })
+  const b = new CloudBackend(effectiveFor(dav, { cacheDir: mirror }))
+  await assert.rejects(() => b.refresh(), err => ['MIRROR_TARGET_INVALID','MIRROR_COMMIT_FAILED'].includes(err.code))
+  assert.equal(b.synced, false)
+  assert.equal(b.lastSyncAt, 0)
+  assert.deepEqual(readdirSync(mirror), ['.dsh-mirror.json'])
+})
+
+test('多个下载中有一次认证失效：等待在途 GET 收尾，不发布半份快照', { timeout: 8000 }, async () => {
+  reset()
+  dav.files.set('before.md', Buffer.from('before'))
+  const b = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }))
+  await b.refresh()
+  const manifest = readFileSync(join(b.mirror, '.dsh-mirror.json'), 'utf8')
+  dav.files.set('a.md', Buffer.from('a')); dav.files.set('b.md', Buffer.from('b'))
+  const inFlight = Promise.withResolvers(), rejected = Promise.withResolvers(), release = Promise.withResolvers()
+  try {
+    dav.state.onGet = async rel => {
+      if (rel === 'a.md') { await inFlight.promise; rejected.resolve(); return 403 }
+      if (rel === 'b.md') { inFlight.resolve(); await release.promise }
+    }
+    const result = b.refresh()
+    await rejected.promise
+    release.resolve()
+    await assert.rejects(result, { code: 'CLOUD_FORBIDDEN' })
+    assert.deepEqual(readdirSync(b.mirror).sort(), ['.dsh-mirror.json', 'before.md'])
+    assert.equal(readFileSync(join(b.mirror,'.dsh-mirror.json'),'utf8'), manifest)
+  } finally { release.resolve(); dav.state.onGet=null }
+})
+
+test('Windows 命名冲突：目录与文件的大小写变体均不落盘', { skip: process.platform !== 'win32' }, async () => {
+  for (const pair of [['Alpha.md','alpha.md'],['Group/one.md','group/two.md']]) {
+    reset()
+    for (const p of pair) dav.files.set(p, Buffer.from(p))
+    const b = new CloudBackend(effectiveFor(dav, { cacheDir: join(nextDir(), 'mirror') }))
+    const gets = dav.state.gets
+    await assert.rejects(() => b.refresh(), { code: 'MIRROR_PATH_COLLISION' })
+    assert.equal(dav.state.gets, gets)
+    assert.deepEqual(readdirSync(b.mirror), [])
+  }
+})
+
+test('本机状态只计库内普通文件，不遍历外部目录链接', async () => {
+  const root = join(nextDir(), 'root'), other = join(nextDir(), 'other')
+  mkdirSync(join(root, 'folder'), { recursive: true })
+  mkdirSync(other, { recursive: true })
+  writeFileSync(join(root,'folder','note.md'),'fixture')
+  writeFileSync(join(other,'external.md'),'fixture')
+  symlinkSync(other, join(root, 'shortcut'), process.platform === 'win32' ? 'junction' : 'dir')
+  const stats = await new LocalBackend({local:{root},publish:{script:''}}).status({probe:true})
+  assert.equal(stats.files,1)
+  assert.equal(stats.markdownFiles,1)
+  assert.equal(stats.writable,true)
+  assert.equal(stats.probe.read,true)
+  assert.equal(stats.probe.write,null)
+  assert.equal(stats.probe.writeTested,false)
+  assert.equal(stats.probe.writeAccessHint,stats.writable)
+})
+
+test('本机目录计数遇 I/O 失败：报告下界和未知，而非成功读写', async t => {
+  const root = join(nextDir(), 'root'), dir = join(root, 'pending')
+  mkdirSync(dir, {recursive:true})
+  writeFileSync(join(root,'known.md'), 'known')
+  const original = fs.opendirSync
+  const mock = t.mock.method(fs,'opendirSync', (path,...args) => {
+    if (path === dir) throw Object.assign(new Error('synthetic unavailable directory'), {code:'EACCES'})
+    return original(path,...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const b = new LocalBackend({local:{root},publish:{script:''}})
+    const result = await b.status({probe:true})
+    assert.equal(result.files,1)
+    assert.equal(result.partial,true)
+    assert.equal(result.probe.ok,false)
+    assert.equal(result.probe.read,null)
+    assert.equal(result.probe.write,null)
+    assert.equal(result.probe.writeTested,false)
+    const missing = await new LocalBackend({local:{root:join(root,'absent')},publish:{script:''}}).status({probe:true})
+    assert.equal(missing.probe.read,false)
+    assert.equal(missing.probe.write,null)
+    assert.equal(missing.probe.writeAccessHint,null)
+  } finally { mock.mock.restore(); syncBuiltinESMExports() }
 })

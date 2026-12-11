@@ -39,6 +39,11 @@ import { startFakeObsidian } from '../test/fixtures/obsidian.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const server = join(here, '..', 'mcp', 'server.mjs')
+if (process.argv.includes('--smoke')) {
+  const { smoke } = await import('../test/package-mcp-smoke.mjs')
+  await smoke(process.env.AML_TEST_PACKAGE_ROOT || resolve(here,'..'))
+  process.exit(0)
+}
 const doWrite = process.argv.includes('--write')
 
 const EXPECTED = [
@@ -67,7 +72,7 @@ const makeSession = (envOverrides) => {
   for (const key of Object.keys(childEnv)) {
     if (key.startsWith('AGENTMEMORY_')) delete childEnv[key]
   }
-  Object.assign(childEnv, envOverrides)
+  Object.assign(childEnv, { HOME: tmpRoot, USERPROFILE: tmpRoot, DSH_HOME:tmpRoot, DSH_AGENTS_HOME:tmpRoot }, envOverrides)
   const child = spawn(process.execPath, [server], { stdio: ['pipe', 'pipe', 'pipe'], env: childEnv })
   child.stderr.on('data', (b) => process.stderr.write(`[server] ${b}`))
 
@@ -84,9 +89,9 @@ const makeSession = (envOverrides) => {
   const rpc = (method, params) =>
     new Promise((resolve, reject) => {
       const id = nextId++
-      pending.set(id, resolve)
+      const deadline = setTimeout(() => { pending.delete(id); reject(new Error('timeout '+method)) }, 30_000)
+      pending.set(id, msg => { clearTimeout(deadline); resolve(msg) })
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
-      setTimeout(() => reject(new Error(`timeout: ${method}`)), 30_000)
     })
   return {
     child,
