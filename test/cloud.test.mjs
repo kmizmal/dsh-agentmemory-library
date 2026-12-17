@@ -139,7 +139,7 @@ test('写入：先 PUT 远端、再落镜像；检索立刻命中', async () => 
   const backend = backendFor(dav, mirror)
   await backend.list('')
 
-  const written = await backend.write('主题/新增.md', '---\nsummary: 新增\n---\n\n独特标记 qqqzzz', { mode: 'overwrite' })
+  const written = await backend.write('主题/新增.md', '---\nsummary: 新增\ndate: 2026-01-01\ntags: [测试]\n---\n\n独特标记 qqqzzz', { mode: 'overwrite' })
   assert.equal(written.changed, true)
   assert.equal(written.backend, 'cloud')
   assert.equal(dav.files.get('主题/新增.md').toString('utf8').includes('qqqzzz'), true)
@@ -148,7 +148,7 @@ test('写入：先 PUT 远端、再落镜像；检索立刻命中', async () => 
 
   // 内容相同 → changed:false，且不再 PUT
   const putsBefore = dav.state.puts
-  const again = await backend.write('主题/新增.md', '---\nsummary: 新增\n---\n\n独特标记 qqqzzz', { mode: 'overwrite' })
+  const again = await backend.write('主题/新增.md', '---\nsummary: 新增\ndate: 2026-01-01\ntags: [测试]\n---\n\n独特标记 qqqzzz', { mode: 'overwrite' })
   assert.equal(again.changed, false)
   assert.equal(dav.state.puts, putsBefore)
 })
@@ -387,4 +387,53 @@ test('越界 href（编码斜杠 + ..）不会被写到镜像外', async () => {
   assert.ok(result.failed.some((f) => f.code === 'PATH_ESCAPES_LIBRARY'), JSON.stringify(result.failed))
   assert.equal(existsSync(join(mirror, 'escape.md')), false)
   assert.equal(readdirSync(mirror).includes('ok.md'), true)
+})
+
+test('invalidNoMutation：受管目录非法头在首次 PUT 前拒绝，远端与镜像逐字节不变', async () => {
+  resetRemote()
+  const good = '---\nsummary: 合规\ndate: 2026-01-01\ntags: [测试]\n---\n\n# 标题\n正文\n'
+  dav.files.set('主题/合规.md', Buffer.from(good))
+  const mirror = nextMirror()
+  const backend = backendFor(dav, mirror)
+  await backend.list('')
+  const mirrorFile = join(mirror, '主题', '合规.md')
+  const beforeMirror = readFileSync(mirrorFile, 'utf8')
+  const beforePuts = dav.state.puts
+
+  await assert.rejects(
+    () => backend.write('主题/新坏.md', '---\nsummary: 缺日期与标签\n---\n\n正文', { mode: 'overwrite' }),
+    (error) => {
+      assert.equal(error.code, 'INVALID_FRONTMATTER')
+      assert.ok(Array.isArray(error.issues) && error.issues.length > 0)
+      assert.ok(error.issues.some((i) => i.code === 'MISSING_DATE' && i.field === 'date'))
+      assert.ok(!JSON.stringify(error).includes('正文'), '诊断不回显正文')
+      return true
+    },
+  )
+  assert.equal(dav.state.puts, beforePuts, '非法新稿不得发出 PUT')
+  assert.equal(dav.files.has('主题/新坏.md'), false)
+  assert.equal(existsSync(join(mirror, '主题', '新坏.md')), false)
+
+  await assert.rejects(
+    () => backend.replace('主题/合规.md', { oldString: '\n---\n', newString: '\n---x\n' }),
+    (error) => error.code === 'INVALID_FRONTMATTER' && error.issues.some((i) => i.code === 'UNCLOSED_FRONTMATTER'),
+  )
+  assert.equal(dav.state.puts, beforePuts, '非法替换不得发出 PUT')
+  assert.equal(dav.files.get('主题/合规.md').toString('utf8'), good, '远端逐字节不变')
+  assert.equal(readFileSync(mirrorFile, 'utf8'), beforeMirror, '镜像逐字节不变')
+})
+
+test('deniedStillDenied：create 拒绝覆盖仍报 FILE_EXISTS，不被格式校验抢先改写', async () => {
+  resetRemote()
+  const good = '---\nsummary: 合规\ndate: 2026-01-01\ntags: [测试]\n---\n\n# 标题\n正文\n'
+  dav.files.set('主题/合规.md', Buffer.from(good))
+  const backend = backendFor(dav, nextMirror())
+  await backend.list('')
+  const beforePuts = dav.state.puts
+  await assert.rejects(
+    () => backend.write('主题/合规.md', '# 无头内容', { mode: 'create' }),
+    (error) => error.code === 'FILE_EXISTS',
+  )
+  assert.equal(dav.state.puts, beforePuts)
+  assert.equal(dav.files.get('主题/合规.md').toString('utf8'), good)
 })

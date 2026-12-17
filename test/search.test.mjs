@@ -2,10 +2,15 @@
  * 检索 / 列表 / 读取 / 写入的单测 —— 全部在临时库根上跑，不碰真库。
  */
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createInterface } from 'node:readline'
 import test from 'node:test'
+import { LocalBackend } from '../lib/backend.mjs'
+import { frontmatterOf } from '../lib/frontmatter.mjs'
+import { rebuildIndex } from '../skills/agentmemory-library/scripts/local-index.mjs'
 import {
   allMarkdown,
   formatReadDocument,
@@ -161,22 +166,25 @@ test('索引读取：坏 JSON 返回 undefined 而不是抛', () => {
 
 test('写入：新建 / 覆盖 / 内容相同短路 / create 拒绝覆盖 / append', () => {
   const root = makeLibrary()
-  const created = writeFile(root, '主题/新文件.md', '# 新\n')
+  const made = (body) => doc('summary: 测试笔记\ndate: 2026-01-01\ntags: [测试]', body)
+  const created = writeFile(root, '主题/新文件.md', made('# 新\n'))
   assert.deepEqual({ changed: created.changed, mode: created.mode }, { changed: true, mode: 'overwrite' })
   assert.ok(fs.existsSync(path.join(root, '主题', '新文件.md')))
 
-  const again = writeFile(root, '主题/新文件.md', '# 新\n')
+  const again = writeFile(root, '主题/新文件.md', made('# 新\n'))
   assert.equal(again.changed, false, '内容一致不应触发写盘')
 
-  const overwritten = writeFile(root, '主题/新文件.md', '# 改过\n')
+  const overwrittenContent = made('# 改过\n')
+  const overwritten = writeFile(root, '主题/新文件.md', overwrittenContent)
   assert.equal(overwritten.changed, true)
-  assert.equal(fs.readFileSync(path.join(root, '主题', '新文件.md'), 'utf8'), '# 改过\n')
+  assert.equal(fs.readFileSync(path.join(root, '主题', '新文件.md'), 'utf8'), overwrittenContent)
 
   assert.equal(codeOf(() => writeFile(root, '主题/新文件.md', 'x', { mode: 'create' })), 'FILE_EXISTS')
 
-  writeFile(root, '主题/追加.md', 'a\n', { mode: 'append' })
+  const appendedContent = made('a\n')
+  writeFile(root, '主题/追加.md', appendedContent, { mode: 'append' })
   writeFile(root, '主题/追加.md', 'b\n', { mode: 'append' })
-  assert.equal(fs.readFileSync(path.join(root, '主题', '追加.md'), 'utf8'), 'a\nb\n')
+  assert.equal(fs.readFileSync(path.join(root, '主题', '追加.md'), 'utf8'), `${appendedContent}b\n`)
 })
 
 test('写入：越界 / 索引生成物 / 目录被拒', () => {
@@ -201,14 +209,14 @@ test('写入：符号链接被拒（防写穿库外）', () => {
 
 test('写入：不留临时文件', () => {
   const root = makeLibrary()
-  writeFile(root, '主题/原子.md', '# 原子\n')
+  writeFile(root, '主题/原子.md', doc('summary: 原子写入\ndate: 2026-01-01\ntags: [测试]', '# 原子\n'))
   const leftovers = fs.readdirSync(path.join(root, '主题')).filter((n) => n.startsWith('.tmp-'))
   assert.deepEqual(leftovers, [])
 })
 
 test('写入后能被检索到（同一份实现闭环）', () => {
   const root = makeLibrary()
-  writeFile(root, '主题/闭环.md', doc('summary: 闭环验证', '# 闭环\n\n独特标记 zzzqqq'))
+  writeFile(root, '主题/闭环.md', doc('summary: 闭环验证\ndate: 2026-01-01\ntags: [测试]', '# 闭环\n\n独特标记 zzzqqq'))
   const r = search(root, 'zzzqqq')
   assert.equal(r.total, 1)
   assert.equal(r.hits[0].path, '主题/闭环.md')
@@ -453,4 +461,179 @@ test('查询契约：未提供可信 size 也按 UTF-8 字节计算软上限；�
   const hit = searchDocuments([doc], '甲', {maxMatches: 1}).hits[0]
   assert.equal(hit.matchCount, 3)
   assert.equal(hit.matches.length, 1)
+})
+
+const metadataView = ({title, summary, date, tags, issues}) => ({title, summary, date, tags, ...(issues ? {issues} : {})})
+const expectIssues = [{code: 'MISSING_DATE', field: 'date', line: 1}]
+
+test('sameMetadataAcrossConsumers：合法字段一致，历史异常带安全诊断且行号不漂移', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aml-consumers-'))
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}))
+  fs.mkdirSync(path.join(root, '主题'))
+  const legal = [
+    '---', 'summary: "合法摘要: 含冒号"', 'date: 2026-02-28', 'tags: ["a,b", c]', 'project: 项目甲', 'custom: 保留键', '---',
+    '', '# 标题', '', '第一行', '正文标记',
+  ].join('\n')
+  const legacy = ['---', 'summary: 历史摘要', 'tags: [旧, 笔记]', '---', '', '# 历史', '', '旧正文标记'].join('\n')
+  fs.writeFileSync(path.join(root, '主题', '合法.md'), legal)
+  fs.writeFileSync(path.join(root, '主题', '历史.md'), legacy)
+
+  const searchLegal = search(root, '正文标记').hits[0]
+  const searchLegacy = search(root, '旧正文标记').hits[0]
+  assert.equal(searchLegal.title, '标题')
+  assert.equal(searchLegal.summary, '合法摘要: 含冒号')
+  assert.equal(searchLegal.date, '2026-02-28')
+  assert.deepEqual(searchLegal.tags, ['a,b', 'c'])
+  assert.equal(searchLegal.issues, undefined)
+  assert.deepEqual(searchLegal.matches, [{line: 12, text: '正文标记'}])
+  assert.deepEqual(searchLegacy.issues, expectIssues)
+  assert.deepEqual(searchLegacy.tags, ['旧', '笔记'])
+  assert.deepEqual(searchLegacy.matches, [{line: 8, text: '旧正文标记'}])
+  assert.ok(!JSON.stringify(searchLegacy.issues).includes('历史摘要'), '诊断不回显内容')
+
+  const entries = listResult(root, '主题').entries
+  const listLegal = entries.find(e => e.path === '主题/合法.md')
+  const listLegacy = entries.find(e => e.path === '主题/历史.md')
+  assert.deepEqual(metadataView(listLegal), metadataView(searchLegal))
+  assert.deepEqual(metadataView(listLegacy), metadataView(searchLegacy))
+  assert.deepEqual(Object.keys(listLegal).filter(k => ['path','kind','size','mtime','title','summary','date','tags'].includes(k)).sort(),
+    ['date','kind','mtime','path','size','summary','tags','title'])
+
+  const readLegal = readFile(root, '主题/合法.md', {lines: '8-12'})
+  const readLegacy = readFile(root, '主题/历史.md', {lines: '5-8'})
+  assert.deepEqual(readLegal.frontmatter.tags, searchLegal.tags)
+  assert.equal(readLegal.frontmatter.summary, searchLegal.summary)
+  assert.equal(readLegal.frontmatter.date, searchLegal.date)
+  assert.equal(readLegal.frontmatter.title, searchLegal.title)
+  assert.equal(readLegal.frontmatter.issues, undefined)
+  assert.deepEqual(readLegacy.frontmatter.issues, expectIssues)
+  assert.equal(readLegal.totalLines, 12)
+  assert.match(readLegal.content, /^\s*8│ .*$/m)
+  assert.match(readLegal.content, /\n\s*12│ 正文标记$/m)
+  assert.match(readLegacy.content, /\n\s*8│ 旧正文标记$/m)
+  for (const field of ['path','size','mtime','totalLines','from','to','frontmatter','content']) {
+    assert.ok(field in readLegal && field in readLegacy, `读取保留字段 ${field}`)
+  }
+
+  const backend = new LocalBackend({local: {root}, publish: {script: ''}})
+  const bSearch = await backend.search('正文标记', {limit: 10})
+  const bList = await backend.list('主题', {limit: 10})
+  const bRead = await backend.read('主题/合法.md', {lines: '8-12'})
+  assert.deepEqual(metadataView(bSearch.hits[0]), metadataView(searchLegal))
+  assert.deepEqual(metadataView(bList.entries.find(e => e.path === '主题/合法.md')), metadataView(searchLegal))
+  assert.deepEqual(bRead.frontmatter.tags, searchLegal.tags)
+
+  const index = rebuildIndex(root).index
+  const idxLegal = index.files.find(f => f.path === '主题/合法.md')
+  const idxLegacy = index.files.find(f => f.path === '主题/历史.md')
+  assert.deepEqual(metadataView(idxLegal), metadataView(searchLegal))
+  assert.deepEqual(metadataView(idxLegacy), metadataView(searchLegacy))
+
+  // MCP enters the same LocalBackend as the DSH tools; keep the actual protocol
+  // call here so diagnostic fields cannot be dropped by a projection layer.
+  const childEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('AGENTMEMORY_')))
+  Object.assign(childEnv, { AGENTMEMORY_MODE: 'local', AGENTMEMORY_LOCAL_ROOT: root, AGENTMEMORY_ROOT: root, HOME: root, USERPROFILE: root, DSH_HOME: root, DSH_AGENTS_HOME: root })
+  const child = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'mcp', 'server.mjs')], { cwd: root, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] })
+  let stderr = ''
+  child.stderr.on('data', b => { stderr += b })
+  const pending = new Map()
+  let nextId = 1
+  const rl = createInterface({input: child.stdout})
+  rl.on('line', line => {
+    const message = JSON.parse(line)
+    const settle = pending.get(message.id)
+    if (settle) { pending.delete(message.id); settle(message) }
+  })
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error('MCP timeout: ' + stderr)) }, 15_000)
+    pending.set(id, message => { clearTimeout(timer); resolve(message) })
+    child.stdin.write(JSON.stringify({jsonrpc: '2.0', id, method, params}) + '\n')
+  })
+  try {
+    const init = await rpc('initialize', {protocolVersion: '2025-06-18', capabilities: {}, clientInfo: {name: 'metadata-test', version: '1'}})
+    assert.equal(init.result.protocolVersion, '2025-06-18')
+    child.stdin.write(JSON.stringify({jsonrpc: '2.0', method: 'notifications/initialized'}) + '\n')
+    const call = async (name, args) => (await rpc('tools/call', {name, arguments: args})).result.structuredContent
+    const mcpSearch = await call('library_search', {query: '正文标记'})
+    const mcpLegacySearch = await call('library_search', {query: '旧正文标记'})
+    const mcpList = await call('library_list', {dir: '主题'})
+    const mcpRead = await call('library_read', {path: '主题/历史.md', lines: '5-8'})
+    assert.deepEqual(metadataView(mcpSearch.hits[0]), metadataView(searchLegal))
+    assert.deepEqual(metadataView(mcpLegacySearch.hits[0]), metadataView(searchLegacy))
+    assert.deepEqual(metadataView(mcpList.entries.find(e => e.path === '主题/合法.md')), metadataView(searchLegal))
+    assert.deepEqual(metadataView(mcpList.entries.find(e => e.path === '主题/历史.md')), metadataView(searchLegacy))
+    assert.deepEqual(mcpRead.frontmatter.issues, expectIssues)
+    assert.match(mcpRead.content, /\n\s*8│ 旧正文标记$/m)
+    const invalidResponse = await rpc('tools/call', {
+      name: 'library_write', arguments: {
+        path: '主题/非法.md', mode: 'create',
+        content: ['---', 'summary: 说明: 未加引号', 'tags: [x]', 'date: 2026-01-01', '---', '', '# 非法'].join('\n'),
+      },
+    })
+    assert.equal(invalidResponse.result.isError, true)
+    const mcpInvalid = JSON.parse(invalidResponse.result.content[0].text)
+    assert.equal(mcpInvalid.ok, false)
+    assert.equal(mcpInvalid.code, 'INVALID_FRONTMATTER')
+    assert.deepEqual(mcpInvalid.issues, [{ code: 'COLON_IN_SCALAR', field: 'summary', line: 2 }])
+    assert.equal(fs.existsSync(path.join(root, '主题', '非法.md')), false)
+  } finally {
+    rl.close()
+    if (child.exitCode === null) {
+      await new Promise(resolve => { child.once('close', resolve); child.kill() })
+    }
+  }
+})
+
+test('查询契约：格式诊断只出现在受管目录，其他路径沿用旧读取契约', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aml-managed-scope-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'notes'))
+  fs.mkdirSync(path.join(root, '主题'))
+  fs.writeFileSync(path.join(root, 'notes', 'a.md'), '# 普通文件\nplain marker\n')
+  fs.writeFileSync(path.join(root, '主题', 'b.md'), '# 受管文件\nmanaged marker\n')
+
+  const plain = search(root, 'plain marker').hits[0]
+  const managed = search(root, 'managed marker').hits[0]
+  assert.equal('issues' in plain, false)
+  assert.deepEqual(managed.issues.map(i => i.code), ['MISSING_FRONTMATTER'])
+
+  const plainRead = readFile(root, 'notes/a.md')
+  const managedRead = readFile(root, '主题/b.md')
+  assert.equal('issues' in plainRead.frontmatter, false)
+  assert.deepEqual(managedRead.frontmatter.issues.map(i => i.code), ['MISSING_FRONTMATTER'])
+
+  const plainList = listResult(root, 'notes').entries[0]
+  const managedList = listResult(root, '主题').entries[0]
+  assert.equal('issues' in plainList, false)
+  assert.deepEqual(managedList.issues.map(i => i.code), ['MISSING_FRONTMATTER'])
+
+  assert.equal('issues' in frontmatterOf('# x', { path: 'notes/a.md' }), false)
+  assert.deepEqual(frontmatterOf('# x', { path: '主题/a.md' }).issues.map(i => i.code), ['MISSING_FRONTMATTER'])
+})
+
+test('查询契约：32KiB 元数据前缀截断不被误报成格式错误', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aml-clipped-header-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, '主题'))
+  const raw = [
+    '---', 'summary: 大头部摘要', 'date: 2026-01-01', 'tags: [大头部]',
+    ...Array.from({ length: 45 }, (_, i) => `extra${i}: ${'a'.repeat(800)}`),
+    '---', '', '# 大头部', '', '正文关键',
+  ].join('\n')
+  fs.writeFileSync(path.join(root, '主题', '大.md'), raw)
+  assert.equal('issues' in frontmatterOf(raw, { path: '主题/大.md' }), false, '完整头部本身合法')
+
+  const listing = listResult(root, '主题', { limit: 1 })
+  assert.equal(listing.partial, true)
+  assert.equal(listing.entries[0].metadataPartial, true)
+  assert.equal('issues' in listing.entries[0], false)
+
+  const read = readFile(root, '主题/大.md')
+  assert.equal(read.partial, true)
+  assert.equal('issues' in read.frontmatter, false)
+  assert.match(read.content, /正文关键$/m)
+
+  const hit = search(root, '正文关键').hits[0]
+  assert.equal('issues' in hit, false, '全文检索不是截断前缀，合法头部不应报错')
 })

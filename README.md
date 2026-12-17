@@ -355,6 +355,7 @@ profile 示例（**令牌不进 profile**）：
 | `OBSIDIAN_CONFLICT`（409）/ `OBSIDIAN_PRECONDITION_FAILED`（412）/ `FILE_EXISTS` | 上游冲突 / 条件不满足 | 创建时 412 = 同名已存在；更新需重读 |
 | `FILE_NOT_FOUND` / `AMBIGUOUS_PATH` / `FILE_TOO_LARGE` / `BAD_LINES` | 读取面既有语义 | 与本地模式一致 |
 | `PUBLISH_OBSIDIAN_UNSUPPORTED` | obsidian 模式不支持本地 publish | 在 vault 主机用本地流程 |
+| `PUBLISH_BASH_UNAVAILABLE` | Windows 自定义 `.sh` 发布脚本找不到 Git Bash 或 WSL 的 bash | 安装 Git for Windows 或启用 WSL；脚本未运行 |
 
 ## 七个工具
 
@@ -370,6 +371,34 @@ profile 示例（**令牌不进 profile**）：
 
 所有失败都以 `{ok:false, code, message}` 的结构化结果返回，**从不抛给宿主**——
 模型能看到原因，一个坏调用不会打断一回合。
+
+### frontmatter 格式校验
+
+对 `主题/`、`经验库/`、`时间线/`、`项目/`、`人设/`（含子目录）中的笔记，写入前使用同一检查器：
+
+- 新建/整篇覆盖必须从头开始有完整的 `---` 头部，包含唯一的顶层键，并具备有效的日历 `date`（`YYYY-MM-DD`）、非空 `summary`（字符串）和至少一个非空字符串的 `tags` 序列。未知键原样保留；旧 `description` 继续按 `summary` 显示兼容。
+- 解析采用明确的 YAML 子集（标量、引号、块标量、行内/块序列），不伪装完整 YAML。重复键、未闭合头部、非法冒号、引号转义错误、嵌套/流程映射、超限等会被拒绝，而不是猜测。
+- 追加/替换：原头部已坏且本次未改动任何头部字节时，可以只改正文，并返回 `formatWarnings`；若改动了头部则最终头部必须合规，原本合规的头部不能被移除。
+- 违反时返回 `INVALID_FRONTMATTER`，只带安全的 `issues:[{code,field,line}]`（行号从 1 起，不返回正文）。本地文件、WebDAV PUT 与镜像均不发生变化。
+- 上述受管目录中的历史坏笔记仍可读取；`library_search` 命中、`library_list` 条目、`library_read` 的 `frontmatter`（以及内置 `_index.json` 条目）携带同样的安全 `issues`，正文行号不变，读取不会回写或修复文件。其他路径保持旧的读取契约；32 KiB 元数据前缀被截断时只标 `metadataPartial`/`partial`，不会把截断误报成语法错误。
+
+失败示例（省略正文）：
+
+```yaml
+---
+summary: 缺日期和标签
+---
+```
+→ `{ code: "INVALID_FRONTMATTER", issues: [{ code: "MISSING_DATE", field: "date", line: 1 }, { code: "MISSING_TAGS", field: "tags", line: 1 }] }`
+
+```yaml
+---
+summary: 说明: 未加引号的冒号会被拒绝
+tags: [示例]
+date: 2026-02-29
+---
+```
+→ 非法冒号与不存在的日历日期（`COLON_IN_SCALAR` / `INVALID_DATE`）会被指到对应行；改写为 `summary: "含冒号: 的摘要"`、`date: 2026-02-28` 即可。
 
 ## 模式切换逻辑
 
@@ -451,6 +480,7 @@ tool call
 | PROPFIND 清单不完整（片段/属性全失败/类型未知） | `CLOUD_LIST_INCOMPLETE` |
 | 镜像清单损坏、身份不符或无主 | `MIRROR_MANIFEST_CORRUPT` / `MIRROR_IDENTITY_MISMATCH` / `MIRROR_IDENTITY_UNKNOWN` / `MIRROR_UNOWNED` |
 | 现有文件不是 UTF-8（append/replace 会改写坏） | `FILE_NOT_UTF8` |
+| 受管目录笔记头部不合规，或最终文本会破坏头部 | `INVALID_FRONTMATTER`（带安全的 `issues`，见上文格式校验） |
 | 密码没有绑定信息（旧配置） | `PASSWORD_BINDING_UNKNOWN` |
 | 密码绑定与当前地址/账号不一致 | `STALE_BINDING` |
 | 地址里有连续斜杠（目标歧义） | `AMBIGUOUS_PATH` |
@@ -470,9 +500,11 @@ HTTP 接口（`/api/agentmemory-library/*`）有两道闸：DSH 的信任栅栏
 
 **写库不需要 publish。** 查询当前笔记，不依赖生成的索引；受预算限制时结果会标记 `partial: true` 并给出提示。
 
-默认 `library_publish` 用 Node 在**当前本地库**重建 `_索引.md`、`_index.json`。`check:true` 只读检查最近改动，`noVerify:true` 保留兼容参数。内置维护不上传、不探活服务、不检查备份；显式自定义脚本按脚本自己的约定工作。旧的 .sh 脚本需要 Bash。
+默认 `library_publish` 用 Node 在**当前本地库**重建 `_索引.md`、`_index.json`。`check:true` 只读检查最近改动，`noVerify:true` 保留兼容参数。内置维护不上传、不探活服务、不检查备份；显式自定义脚本按脚本自己的约定工作。旧的 .sh 脚本需要 Bash：Windows 上优先用 Git for Windows 的 bash（参数按数组原样传入，不拼 shell 命令），没有时退到 `wsl.exe -e bash`；两者都找不到返回 `PUBLISH_BASH_UNAVAILABLE`，不运行脚本。PATH 上的 `WindowsApps\bash.exe` 是 WSL 启动别名，会重新展开参数，不会被当作 bash 使用。
 
 写/替换可显式传 `publish:true`。请分别看写操作的 `ok` 和嵌套的 `publish.ok`：如果笔记已写，索引失败只需重试维护，不要重复写入。云端/Obsidian 不支持本地发布。
+
+例如返回 `{ ok: true, changed: true, publish: { ok: false, code: "PUBLISH_TIMEOUT" } }` 表示**笔记已经写入，只是维护脚本失败**：先用 `library_read` 核对已写内容，再单独重试 `library_publish`；不要重放 `append` 或再次覆盖。反之，若写操作本身失败（`ok:false` 且带 `INVALID_FRONTMATTER` 等），则尚未写入，不需要维护重试。
 
 ## 为什么要 `library_replace`
 

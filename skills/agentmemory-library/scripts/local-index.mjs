@@ -29,8 +29,8 @@ function generate(root) {
   for (const { path, abs } of walk(root)) {
     const entry = { path, size:statSync(abs).size }
     if (isMarkdown(path)) {
-      const raw = readFileSync(abs,'utf8'); const {title, tags, date, project, summary} = metadata(raw)
-      Object.assign(entry,{title,tags,date,project,summary,lines:raw.split('\n').length})
+      const raw = readFileSync(abs,'utf8'); const {title, tags, date, project, summary, issues} = metadata(raw, path)
+      Object.assign(entry,{title,tags,date,project,summary,issues,lines:raw.split('\n').length})
     }
     files.push(entry)
     const key = posix.dirname(path); (dirs[key === '.' ? '(根)' : key] ??= []).push(entry)

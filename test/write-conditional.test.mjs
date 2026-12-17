@@ -6,7 +6,7 @@
  * G6：没有 ETag 时不能再拿「字节数相同」当「没变」的证据 —— 重新取正文。
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -200,4 +200,62 @@ test('PUT 已获 2xx 后退役：只提交一次，明确报告远端成功、�
     assert.equal(dav.state.puts, 1)
     assert.equal(dav.files.get('accepted.md').toString(), 'accepted')
   } finally { dav.state.onGet = null }
+})
+
+const goodManagedNote = (body = '# 标题\n正文\n') =>
+  `---\nsummary: 合规\ndate: 2026-01-01\ntags: [测试]\n---\n\n${body}`
+
+test('invalidNoMutation：受管目录非法头在条件 PUT 前拒绝，远端与镜像不变', async () => {
+  reset()
+  const backend = backendFor(dav, { refreshTtlMs: 60_000 })
+  await backend.refresh({ force: true })
+  const mirrorFile = join(backend.mirror, '主题', '坏.md')
+
+  await assert.rejects(
+    () => backend.write('主题/坏.md', '---\nsummary: 缺日期与标签\n---\n\n正文', { mode: 'overwrite' }),
+    (error) => {
+      assert.equal(error.code, 'INVALID_FRONTMATTER')
+      assert.ok(error.issues.some((i) => i.code === 'MISSING_DATE' && i.field === 'date'))
+      assert.ok(!JSON.stringify(error).includes('正文'), '诊断不回显正文')
+      return true
+    },
+  )
+  assert.equal(dav.state.puts, 0, '非法输入不发出 PUT')
+  assert.equal(dav.state.putChecks.length, 0)
+  assert.equal(dav.files.has('主题/坏.md'), false)
+  assert.equal(existsSync(mirrorFile), false)
+})
+
+test('deniedStillDenied：create 拒绝覆盖仍报 FILE_EXISTS，不被格式校验抢先改写', async () => {
+  reset()
+  const good = goodManagedNote()
+  dav.files.set('主题/合规.md', Buffer.from(good))
+  const backend = backendFor(dav, { refreshTtlMs: 60_000 })
+  await backend.refresh({ force: true })
+  const before = dav.state.puts
+
+  await assert.rejects(
+    () => backend.write('主题/合规.md', '# 无头内容', { mode: 'create' }),
+    (error) => error.code === 'FILE_EXISTS',
+  )
+  assert.equal(dav.state.puts, before)
+  assert.equal(dav.files.get('主题/合规.md').toString('utf8'), good)
+})
+
+test('conflictStillConflict：受管目录远端陈旧基线仍报 CLOUD_WRITE_CONFLICT 且不发 PUT', async () => {
+  reset()
+  const good = goodManagedNote()
+  const remoteV2 = goodManagedNote('# 标题\n远端新版\n')
+  dav.files.set('主题/合规.md', Buffer.from(good))
+  const backend = backendFor(dav, { refreshTtlMs: 60_000 })
+  await backend.refresh({ force: true })
+  await backend.read('主题/合规.md', { lines: '1' })
+  dav.files.set('主题/合规.md', Buffer.from(remoteV2))
+
+  await assert.rejects(
+    () => backend.write('主题/合规.md', goodManagedNote('# 标题\n我的新版\n'), { mode: 'overwrite' }),
+    (error) => error.code === 'CLOUD_WRITE_CONFLICT',
+  )
+  assert.equal(dav.state.putChecks.length, 0, '冲突在发出 PUT 前拦下')
+  assert.equal(dav.files.get('主题/合规.md').toString('utf8'), remoteV2)
 })

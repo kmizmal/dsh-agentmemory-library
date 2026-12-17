@@ -142,3 +142,41 @@ test('大文件只改一处，其余字节原样保留', () => {
   assert.equal(after, original.replace('中间的目标句子', '中间的已改句子'))
   assert.ok(r.lines > 10000)
 })
+
+test('rejectBrokenFinalHeader：替换改坏头部或清空字段被拒，原文逐字节不变', () => {
+  const root = mkRoot()
+  const dir = path.join(root, '主题')
+  fs.mkdirSync(dir, { recursive: true })
+  const original = ['---', 'summary: 原摘要', 'date: 2026-01-01', 'tags: [测试]', '---', '', '# 标题', '原文', ''].join('\n')
+  fs.writeFileSync(path.join(dir, '合规.md'), original)
+
+  let error
+  try {
+    replaceInFile(root, '主题/合规.md', { oldString: '\n---\n\n# 标题', newString: '\n---x\n\n# 标题' })
+  } catch (e) { error = e }
+  assert.equal(error?.code, 'INVALID_FRONTMATTER')
+  assert.ok(error.issues.some((i) => i.code === 'UNCLOSED_FRONTMATTER'))
+  assert.equal(fs.readFileSync(path.join(dir, '合规.md'), 'utf8'), original)
+
+  error = undefined
+  try {
+    replaceInFile(root, '主题/合规.md', { oldString: 'summary: 原摘要', newString: 'summary: ' })
+  } catch (e) { error = e }
+  assert.equal(error?.code, 'INVALID_FRONTMATTER')
+  assert.ok(error.issues.some((i) => i.code === 'EMPTY_SUMMARY' && i.field === 'summary'))
+  assert.equal(fs.readFileSync(path.join(dir, '合规.md'), 'utf8'), original)
+  assert.deepEqual(fs.readdirSync(dir), ['合规.md'])
+})
+
+test('legacyBodyOnly：替换无头历史笔记的正文仍可写并回报格式警告', () => {
+  const root = mkRoot()
+  const dir = path.join(root, '主题')
+  fs.mkdirSync(dir, { recursive: true })
+  const original = '# 历史笔记\n旧结论\n'
+  fs.writeFileSync(path.join(dir, '历史.md'), original)
+  const result = replaceInFile(root, '主题/历史.md', { oldString: '旧结论', newString: '新结论' })
+  assert.equal(result.changed, true)
+  assert.equal(fs.readFileSync(path.join(dir, '历史.md'), 'utf8'), '# 历史笔记\n新结论\n')
+  assert.ok(result.formatWarnings?.some((i) => i.code === 'MISSING_FRONTMATTER'))
+  assert.deepEqual(fs.readdirSync(dir), ['历史.md'])
+})

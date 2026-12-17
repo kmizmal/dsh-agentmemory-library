@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { writeFile } from '../lib/publish.mjs'
@@ -73,4 +73,67 @@ test('independent replacement processes keep disjoint edits to the same note', a
   await Promise.all(words.map(word=>run(process.execPath,['--input-type=module','-e',body,url,root,word],{timeout:10000})))
   assert.equal(readFileSync(dest,'utf8'),words.join('\n').toUpperCase())
   assert.deepEqual(readdirSync(root),['draft.md'])
+})
+
+const validManagedNote = () => ['---','summary: 原摘要','date: 2026-01-01','tags: [测试]','---','','# 标题','旧正文',''].join('\n')
+
+test('rejectBrokenFinalHeader：写坏头部、清空字段或删掉闭合符均被拒且原文不变', t => {
+  const root = fixture(t), dir = join(root, '主题')
+  mkdirSync(dir, { recursive: true })
+  const rel = '主题/合规.md'
+  const original = validManagedNote()
+  writeFile(root, rel, original, { mode: 'create' })
+  const assertInvalid = (fn, field, code) => {
+    let error
+    try { fn() } catch (e) { error = e }
+    assert.ok(error, '应当抛出 INVALID_FRONTMATTER')
+    assert.equal(error.code, 'INVALID_FRONTMATTER')
+    assert.ok(Array.isArray(error.issues) && error.issues.length > 0 && error.issues.length <= 12)
+    assert.ok(error.issues.some((i) => i.code === code && i.field === field))
+    assert.ok(!JSON.stringify(error).includes('旧正文'), '诊断不回显正文')
+    return error
+  }
+
+  // 整篇覆盖丢掉头部
+  assertInvalid(() => writeFile(root, rel, '# 把头部覆盖没了\n'), '', 'MISSING_FRONTMATTER')
+  assert.equal(readFileSync(join(dir, '合规.md'), 'utf8'), original)
+
+  // 精准替换把摘要清空
+  assertInvalid(
+    () => replaceInFile(root, rel, { oldString: 'summary: 原摘要', newString: 'summary: ' }),
+    'summary',
+    'EMPTY_SUMMARY',
+  )
+  assert.equal(readFileSync(join(dir, '合规.md'), 'utf8'), original)
+
+  // 精准替换改坏闭合分隔符
+  assertInvalid(
+    () => replaceInFile(root, rel, { oldString: '\n---\n\n# 标题', newString: '\n---x\n\n# 标题' }),
+    '',
+    'UNCLOSED_FRONTMATTER',
+  )
+  assert.equal(readFileSync(join(dir, '合规.md'), 'utf8'), original, '拒绝时原文件逐字节不变')
+
+  // 新建即缺头部：不产生文件
+  assertInvalid(() => writeFile(root, '主题/新坏稿.md', '# 无头新稿\n', { mode: 'create' }), '', 'MISSING_FRONTMATTER')
+  assert.deepEqual(readdirSync(dir), ['合规.md'], '拒绝后不留文件、锁或临时文件')
+})
+
+test('legacyBodyOnly：历史无头笔记只改正文仍可写，并回报可发现的安全警告', t => {
+  const root = fixture(t), dir = join(root, '主题')
+  mkdirSync(dir, { recursive: true })
+  const rel = '主题/历史笔记.md'
+  const original = '# 历史笔记\n旧正文\n'
+  writeFileSync(join(dir, '历史笔记.md'), original)
+
+  const appended = writeFile(root, rel, '新增行\n', { mode: 'append' })
+  assert.equal(readFileSync(join(dir, '历史笔记.md'), 'utf8'), original + '新增行\n')
+  assert.equal(appended.changed, true)
+  assert.ok(appended.formatWarnings?.some((i) => i.code === 'MISSING_FRONTMATTER'), '追加正文回报格式警告')
+
+  const replaced = replaceInFile(root, rel, { oldString: '旧正文', newString: '新正文' })
+  assert.equal(readFileSync(join(dir, '历史笔记.md'), 'utf8'), '# 历史笔记\n新正文\n新增行\n')
+  assert.equal(replaced.changed, true)
+  assert.ok(replaced.formatWarnings?.some((i) => i.code === 'MISSING_FRONTMATTER'), '替换正文回报格式警告')
+  assert.deepEqual(readdirSync(dir), ['历史笔记.md'], '无锁与临时文件残留')
 })

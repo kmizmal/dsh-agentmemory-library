@@ -30,6 +30,10 @@ const codeIs = (code) => (error) => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// 受管目录（主题/）的写入需符合资料库笔记格式；非受管路径（如 沙盒/）不强制。
+const note = (body = '') =>
+  `---\nsummary: 测试笔记\ndate: 2026-01-01\ntags: [测试]\n---\n\n${body}`
+
 /**
  * 生效配置（readConfig → resolveEffective 全链路）。http fixture 模拟的是
  * 「操作者已显式开启 AGENTMEMORY_OBSIDIAN_ALLOW_HTTP=1」的部署。
@@ -102,7 +106,7 @@ test('page credential rotation changes the runtime client without changing ordin
   const active = pool.get(effective, rotated.signature, rotated)
   assert.notEqual(active, oldBackend)
   assert.match((await active.read('主题/a.md')).content, /第一行内容/)
-  await assert.rejects(active.write('主题/new.md', 'never'), codeIs('OBSIDIAN_WRITE_FORBIDDEN'))
+  await assert.rejects(active.write('主题/new.md', note('never')), codeIs('OBSIDIAN_WRITE_FORBIDDEN'))
   assert.equal(fx.state.putCount, 0)
 
   pair = null
@@ -114,7 +118,7 @@ test('PUT checks backend retirement again after awaiting the credential guard', 
   t.after(() => fx.close())
   const backend = unlockedBackend(fx)
   await assert.rejects(
-    backend.write('主题/stale.md', 'must not write', {
+    backend.write('主题/stale.md', note('must not write'), {
       beforeSend: async () => {
         await Promise.resolve()
         backend.retire()
@@ -168,7 +172,7 @@ test('writesFailClosed：read/无声明/声明指错/索引生成物 → 各自�
     ]
     for (const item of cases) {
       const before = fx.state.requests.length
-      await assert.rejects(() => item.make().write(item.rel, '# 内容'), (error) => {
+      await assert.rejects(() => item.make().write(item.rel, note('# 内容')), (error) => {
         assert.equal(error.code, item.code, `${item.label}：期望 ${item.code}，实际 ${error.code}（${error.message}）`)
         return true
       })
@@ -187,7 +191,7 @@ test('createIsConditionalAndSerial：省略 mode 按 create；同名并发恰好
     const backend = unlockedBackend(fx)
 
     // 省略 mode → create：PUT 带 If-None-Match: *，content-type 是 markdown
-    const created = await backend.write('主题/条件写.md', '# 条件写\n第一行')
+    const created = await backend.write('主题/条件写.md', note('# 条件写\n第一行'))
     assert.equal(created.mode, 'create')
     const puts = putRequests(fx)
     assert.equal(puts.length, 1)
@@ -199,8 +203,8 @@ test('createIsConditionalAndSerial：省略 mode 按 create；同名并发恰好
     // 由上游条件写判定，不在本地短路（串行队列保证先后有序）
     const firstPutCount = fx.state.putCount
     const results = await Promise.allSettled([
-      backend.write('主题/并发.md', '# 并发A'),
-      backend.write('主题/并发.md', '# 并发B'),
+      backend.write('主题/并发.md', note('# 并发A')),
+      backend.write('主题/并发.md', note('# 并发B')),
     ])
     const fulfilled = results.filter((r) => r.status === 'fulfilled')
     const rejected = results.filter((r) => r.status === 'rejected')
@@ -209,14 +213,14 @@ test('createIsConditionalAndSerial：省略 mode 按 create；同名并发恰好
     codeIs('FILE_EXISTS')(rejected[0].reason)
     assert.equal(fx.state.putCount - firstPutCount, 2, '两个 create 都发出了 PUT（第二个靠上游 412 判定）')
     assert.ok(
-      ['# 并发A', '# 并发B'].includes(fx.files.get(`${FOLDER}/主题/并发.md`)),
+      [note('# 并发A'), note('# 并发B')].includes(fx.files.get(`${FOLDER}/主题/并发.md`)),
       '恰好一份正文落盘',
     )
 
     // 父目录不在列举中 → 拒绝且 0 PUT（即使上游 PUT 会自动建目录）
     const beforeDeep = fx.state.requests.length
     const beforeDeepPuts = fx.state.putCount
-    await assert.rejects(() => backend.write('不存在的目录/新.md', '# x'), (error) => {
+    await assert.rejects(() => backend.write('不存在的目录/新.md', note('# x')), (error) => {
       assert.equal(error.code, 'OBSIDIAN_DIR_UNDETERMINED')
       assert.match(error.message, /不自动创建目录/)
       return true
@@ -226,7 +230,7 @@ test('createIsConditionalAndSerial：省略 mode 按 create；同名并发恰好
 
     // 目标名与现有文件只差大小写 → OBSIDIAN_CONFLICT 且 0 PUT（消息给出实际存在的规范名）
     const beforeAlias = fx.state.putCount
-    await assert.rejects(() => backend.write('主题/A.md', '# x'), (error) => {
+    await assert.rejects(() => backend.write('主题/A.md', note('# x')), (error) => {
       assert.equal(error.code, 'OBSIDIAN_CONFLICT')
       assert.ok(error.message.includes('a.md'), `消息给出实际存在的规范名：${error.message}`)
       return true
@@ -243,7 +247,7 @@ test('createIsConditionalAndSerial：省略 mode 按 create；同名并发恰好
       { ifMatch: '"deadbeef"' },
       { approved: true, ifMatch: '"deadbeef"' },
     ]) {
-      await assert.rejects(() => backend.write('主题/a.md', '# x', opts), (error) => {
+      await assert.rejects(() => backend.write('主题/a.md', note('# x'), opts), (error) => {
         assert.equal(
           error.code,
           'OBSIDIAN_UPDATE_NOT_PERMITTED',
@@ -255,7 +259,7 @@ test('createIsConditionalAndSerial：省略 mode 按 create；同名并发恰好
     assert.equal(fx.state.putCount, beforeUpdate, '更新闸未开放：0 PUT')
 
     // 非法 mode：沿用入口层既有 BAD_MODE
-    await assert.rejects(() => backend.write('主题/bad.md', '# x', { mode: 'banana' }), codeIs('BAD_MODE'))
+    await assert.rejects(() => backend.write('主题/bad.md', note('# x'), { mode: 'banana' }), codeIs('BAD_MODE'))
     assert.equal(fx.state.putCount, beforeUpdate)
   } finally {
     await fx.close()
@@ -268,8 +272,8 @@ test('retiredBackendCannotWrite：排队中的写被取消（0 PUT）；池换�
     // A) 直接 retire：第一个写挂起（putDelayMs），第二个排队；retire 后第二个被取消
     fx.state.putDelayMs = 400
     const backend = unlockedBackend(fx)
-    const first = backend.write('主题/挂起.md', '# 一')
-    const second = backend.write('主题/排队.md', '# 二')
+    const first = backend.write('主题/挂起.md', note('# 一'))
+    const second = backend.write('主题/排队.md', note('# 二'))
     // 等第二个写完成 getStatus 进入队列（first: status+2列举+PUT，second: status → 共 5 个请求）
     const started = Date.now()
     while (fx.state.requests.length < 5 && Date.now() - started < 3000) await sleep(10)
@@ -286,7 +290,7 @@ test('retiredBackendCannotWrite：排队中的写被取消（0 PUT）；池换�
 
     // B) 已退役实例再调用 write：入口即拒，0 出站
     const before = fx.state.requests.length
-    await assert.rejects(() => backend.write('主题/再写.md', '# x'), codeIs('OBSIDIAN_WRITE_CANCELLED'))
+    await assert.rejects(() => backend.write('主题/再写.md', note('# x')), codeIs('OBSIDIAN_WRITE_CANCELLED'))
     assert.equal(fx.state.requests.length, before, '已退役实例的写 0 出站')
 
     // C) BackendPool：签名变化 → 旧实例 retire，其排队/未开始写在入口被取消
@@ -312,14 +316,14 @@ test('retiredBackendCannotWrite：排队中的写被取消（0 PUT）；池换�
       const newBackend = pool.get(e2, signatureOf(e2))
       assert.notEqual(newBackend, oldBackend, '签名变化换新实例')
       const beforeRetired = fx.state.requests.length
-      await assert.rejects(() => oldBackend.write('主题/池.md', '# x'), codeIs('OBSIDIAN_WRITE_CANCELLED'))
+      await assert.rejects(() => oldBackend.write('主题/池.md', note('# x')), codeIs('OBSIDIAN_WRITE_CANCELLED'))
       assert.equal(fx.state.requests.length, beforeRetired, '池退役的旧实例：写请求 0 出站（0 PUT）')
 
       // reset 也退役当前实例
       const e3 = effectiveFor(fx.origin)
       const third = pool.get(e3, signatureOf(e3))
       pool.reset()
-      await assert.rejects(() => third.write('主题/池2.md', '# x'), codeIs('OBSIDIAN_WRITE_CANCELLED'))
+      await assert.rejects(() => third.write('主题/池2.md', note('# x')), codeIs('OBSIDIAN_WRITE_CANCELLED'))
       assert.equal(fx.state.requests.length, beforeRetired, 'reset 退役后同样 0 出站')
     } finally {
       setEnv(saved)
@@ -336,7 +340,7 @@ test('unknownOutcomeIsNotRetried：PUT 挂起超时 → WRITE_OUTCOME_UNKNOWN �
     const backend = unlockedBackend(fx, { timeoutMs: 800 })
     fx.state.hangPutForever = true
     const started = Date.now()
-    await assert.rejects(() => backend.write('主题/未知结果.md', '# 未知'), (error) => {
+    await assert.rejects(() => backend.write('主题/未知结果.md', note('# 未知')), (error) => {
       assert.equal(error.code, 'OBSIDIAN_WRITE_OUTCOME_UNKNOWN')
       assert.match(error.message, /只读核对|重发/)
       return true
@@ -350,7 +354,7 @@ test('unknownOutcomeIsNotRetried：PUT 挂起超时 → WRITE_OUTCOME_UNKNOWN �
     const deadOrigin = dead.origin
     await dead.close()
     const unreachable = unlockedBackend(fx, { client: clientFor(fx, { origin: deadOrigin }) })
-    await assert.rejects(() => unreachable.write('主题/连不上.md', '# x'), codeIs('OBSIDIAN_UNREACHABLE'))
+    await assert.rejects(() => unreachable.write('主题/连不上.md', note('# x')), codeIs('OBSIDIAN_UNREACHABLE'))
     assert.equal(dead.state.putCount, 0, '发送前失败：0 PUT（不可达端口没有收到任何请求）')
   } finally {
     fx.state.hangPutForever = false
@@ -363,8 +367,8 @@ test('untrustedUpdateIsRejected：有效工具 version + ifMatch、approved:true
   try {
     const backend = unlockedBackend(fx)
     // 先 read 拿到有效工具 version（登记在实例 versionRegistry 里）
-    const note = await backend.read('主题/a.md')
-    assert.ok(note.version, '前置：读取签发了工具 version')
+    const readNote = await backend.read('主题/a.md')
+    assert.ok(readNote.version, '前置：读取签发了工具 version')
 
     // replace 携带有效 ifMatch：更新闸未开放，依旧拒绝，0 PUT
     const beforeReplace = fx.state.putCount
@@ -375,7 +379,7 @@ test('untrustedUpdateIsRejected：有效工具 version + ifMatch、approved:true
           newString: '第二行',
           all: false,
           count: 1,
-          ifMatch: note.version,
+          ifMatch: readNote.version,
         }),
       codeIs('OBSIDIAN_UPDATE_NOT_PERMITTED'),
     )
@@ -384,25 +388,25 @@ test('untrustedUpdateIsRejected：有效工具 version + ifMatch、approved:true
     // write 的 overwrite/append、create+ifMatch 即使带 approved:true 也不写
     for (const opts of [
       { mode: 'overwrite', approved: true },
-      { mode: 'append', approved: true, ifMatch: note.version },
-      { approved: true, ifMatch: note.version },
+      { mode: 'append', approved: true, ifMatch: readNote.version },
+      { approved: true, ifMatch: readNote.version },
     ]) {
       const before = fx.state.putCount
-      await assert.rejects(() => backend.write('主题/a.md', '# x', opts), codeIs('OBSIDIAN_UPDATE_NOT_PERMITTED'))
+      await assert.rejects(() => backend.write('主题/a.md', note('# x'), opts), codeIs('OBSIDIAN_UPDATE_NOT_PERMITTED'))
       assert.equal(fx.state.putCount, before)
     }
 
     // 版本白名单：注入 5.6.0 → create 成功；空/其他版本 → WRITE_NOT_VERIFIED，0 PUT
     const before = fx.state.putCount
-    const created = await backend.write('主题/白名单.md', '# 白名单')
+    const created = await backend.write('主题/白名单.md', note('# 白名单'))
     assert.equal(created.mode, 'create')
     assert.ok(created.version, 'create 成功后签发登记过的工具 version')
     assert.ok(backend.versionRegistry.get(created.version), 'create 的版本已登记进 versionRegistry')
 
     const noneBackend = unlockedBackend(fx, { verified: [] })
-    await assert.rejects(() => noneBackend.write('主题/未验证.md', '# x'), codeIs('OBSIDIAN_WRITE_NOT_VERIFIED'))
+    await assert.rejects(() => noneBackend.write('主题/未验证.md', note('# x')), codeIs('OBSIDIAN_WRITE_NOT_VERIFIED'))
     const otherBackend = unlockedBackend(fx, { verified: ['5.7.0'] })
-    await assert.rejects(() => otherBackend.write('主题/未验证2.md', '# x'), codeIs('OBSIDIAN_WRITE_NOT_VERIFIED'))
+    await assert.rejects(() => otherBackend.write('主题/未验证2.md', note('# x')), codeIs('OBSIDIAN_WRITE_NOT_VERIFIED'))
     assert.equal(fx.state.putCount - before, 1, '白名单外的版本：0 PUT（只有白名单内的 create 发出 PUT）')
   } finally {
     await fx.close()
@@ -416,7 +420,7 @@ test('beforeSend 拒发：抛错即在 socket 前中止，0 PUT；入口拿到 P
     let seen = null
     await assert.rejects(
       () =>
-        backend.write('主题/拒发.md', '# x', {
+        backend.write('主题/拒发.md', note('# x'), {
           beforeSend: (info) => {
             seen = info
             throw new LibraryError('OBSIDIAN_WRITE_CANCELLED', '入口 fresh-signature 复查失败：实例已退役')
@@ -437,7 +441,7 @@ test('成功路径端到端：create 落盘 → read 回读内容与 version 一
   const fx = await makeFixture(new Map([...stdFiles(), [`${FOLDER}/沙盒/既有.md`, '# 既有']]))
   try {
     const backend = unlockedBackend(fx)
-    const content = '# 新笔记\n第一行内容'
+    const content = note('# 新笔记\n第一行内容')
     const created = await backend.write('主题/端到端.md', content)
     assert.deepEqual(
       { ...created, version: created.version ? '有' : '无' },
@@ -458,7 +462,7 @@ test('成功路径端到端：create 落盘 → read 回读内容与 version 一
       .map((line) => line.replace(/^ {1,4}\d+│ /, ''))
       .join('\n')
     assert.equal(plain, content, 'read 回读内容一致')
-    assert.equal(back.totalLines, 2)
+    assert.equal(back.totalLines, content.split('\n').length)
     assert.equal(back.version, created.version, 'read 签发的工具 version 与 create 返回的一致（同一上游内容版本）')
 
     await assert.rejects(() => backend.write('主题/端到端.md', content), codeIs('FILE_EXISTS'))
@@ -468,7 +472,7 @@ test('成功路径端到端：create 落盘 → read 回读内容与 version 一
     const sandboxCreated = await sandbox.write('沙盒/新建.md', '# 沙盒新笔记')
     assert.equal(sandboxCreated.path, '沙盒/新建.md')
     assert.equal(fx.files.get(`${FOLDER}/沙盒/新建.md`), '# 沙盒新笔记')
-    await assert.rejects(() => sandbox.write('主题/越界.md', '# x'), codeIs('OBSIDIAN_SCOPE_MISMATCH'))
+    await assert.rejects(() => sandbox.write('主题/越界.md', note('# x')), codeIs('OBSIDIAN_SCOPE_MISMATCH'))
   } finally {
     await fx.close()
   }
@@ -506,7 +510,7 @@ test('生产接线：启动环境 EXCLUSIVE_WRITE_SCOPE 落到实例（env 路�
     await deeper.ensureReady()
     assert.deepEqual(deeper.exclusiveWriteScope.folderSegments, [FOLDER, '沙盒'])
     const before = fx.state.putCount
-    await assert.rejects(() => deeper.write('沙盒/生产.md', '# x'), codeIs('OBSIDIAN_WRITE_NOT_VERIFIED'))
+    await assert.rejects(() => deeper.write('沙盒/生产.md', note('# x')), codeIs('OBSIDIAN_WRITE_NOT_VERIFIED'))
     assert.equal(fx.state.putCount, before, '生产路径白名单为空：0 PUT')
 
     // 声明坏掉：构造不抛，ensureReady 抛 SCOPE_MISMATCH（生产 fail-closed）
@@ -515,6 +519,72 @@ test('生产接线：启动环境 EXCLUSIVE_WRITE_SCOPE 落到实例（env 路�
     await assert.rejects(() => broken.ensureReady(), codeIs('OBSIDIAN_SCOPE_MISMATCH'))
   } finally {
     setEnv(saved)
+    await fx.close()
+  }
+})
+
+test('invalidNoMutation：受管目录坏格式在 PUT 前拒绝，0 PUT 且远端无文件', async () => {
+  const fx = await makeFixture()
+  try {
+    const backend = unlockedBackend(fx)
+    const before = fx.state.putCount
+    await assert.rejects(
+      () => backend.write('主题/坏格式.md', '# 无头内容'),
+      (error) => {
+        assert.equal(error.code, 'INVALID_FRONTMATTER')
+        assert.ok(error.issues.some((i) => i.code === 'MISSING_FRONTMATTER'))
+        assert.ok(!JSON.stringify(error).includes('无头内容'))
+        return true
+      },
+    )
+    await assert.rejects(
+      () => backend.write('主题/坏格式.md', note('bad'), { mode: 'overwrite' }),
+      codeIs('OBSIDIAN_UPDATE_NOT_PERMITTED'),
+    )
+    assert.equal(fx.state.putCount, before, '非法创建与更新形态均 0 PUT')
+    assert.equal(fx.files.has(`${FOLDER}/主题/坏格式.md`), false)
+  } finally {
+    await fx.close()
+  }
+})
+
+test('deniedStillDenied：权限、范围与更新闸拒绝仍保持原错误码，0 PUT', async () => {
+  const fx = await makeFixture()
+  try {
+    const readOnly = unlockedBackend(fx, { access: 'read' })
+    await assert.rejects(() => readOnly.write('主题/坏.md', '# 无头'), codeIs('OBSIDIAN_WRITE_FORBIDDEN'))
+    const noScope = unlockedBackend(fx, { scope: null })
+    await assert.rejects(() => noScope.write('主题/坏.md', '# 无头'), codeIs('OBSIDIAN_SCOPE_NOT_DECLARED'))
+    const backend = unlockedBackend(fx)
+    await assert.rejects(
+      () => backend.write('主题/坏.md', '# 无头', { mode: 'overwrite' }),
+      codeIs('OBSIDIAN_UPDATE_NOT_PERMITTED'),
+    )
+    assert.equal(fx.state.putCount, 0, '被拒写请求不得出站')
+  } finally {
+    await fx.close()
+  }
+})
+
+test('conflictStillConflict：同名冲突与大小写别名仍按冲突拒绝，不被格式校验掩盖', async () => {
+  const fx = await makeFixture()
+  try {
+    const backend = unlockedBackend(fx)
+    const before = fx.state.putCount
+    await assert.rejects(() => backend.write('主题/a.md', note('# 覆盖同名')), codeIs('FILE_EXISTS'))
+    assert.equal(fx.state.putCount, before + 1, '有效内容走到条件 PUT，被 412 判为 FILE_EXISTS')
+
+    const fxAlias = await makeFixture(
+      new Map([...stdFiles(), [`${FOLDER}/主题/Note.md`, '# 已存在']]),
+    )
+    try {
+      const aliasBackend = unlockedBackend(fxAlias)
+      await assert.rejects(() => aliasBackend.write('主题/note.md', '# 无头内容'), codeIs('OBSIDIAN_CONFLICT'))
+      assert.equal(fxAlias.state.putCount, 0, '冲突在出站与格式校验之前拒绝')
+    } finally {
+      await fxAlias.close()
+    }
+  } finally {
     await fx.close()
   }
 })

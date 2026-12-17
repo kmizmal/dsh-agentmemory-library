@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runPublish } from '../lib/publish.mjs'
@@ -57,4 +57,32 @@ test('DSH Windows host without packaged Node fails closed even when the Electron
   process.execPath=fixtureExe
   try { assert.throws(()=>runPublish(undefined,[],{root}),{code:'PUBLISH_NODE_UNAVAILABLE'}) }
   finally { process.execPath=saved }
+})
+
+test('Windows custom bash entry runs from its own folder with exact argv and exit code', {skip: process.platform !== 'win32'}, async t => {
+  const {root,temp}=roots(t)
+  const dir=join(temp,'发布 脚本')
+  mkdirSync(dir)
+  const script=join(dir,'自定义 publish.sh')
+  const marker=join(dir,'args.txt')
+  writeFileSync(script, [
+    '#!/usr/bin/env bash',
+    ': > args.txt',
+    'printf "argc=%s\\n" "$#" >> args.txt',
+    'for a in "$@"; do printf "arg=[%s]\\n" "$a" >> args.txt; done',
+    'printf "root=%s\\n" "$AGENTMEMORY_ROOT" >> args.txt',
+    'printf "pwd=%s\\n" "$PWD" >> args.txt',
+    'exit 7',
+  ].join('\n'))
+  const argv=['--check','带 空格','quote"and\\slash','$NOT_EXPANDED',';echo bad']
+  const result=await runPublish(script, argv, {root, timeoutMs: 10_000})
+  assert.equal(result.ok, false)
+  assert.equal(result.exitCode, 7)
+  assert.deepEqual(result.args, argv)
+  const lines=readFileSync(marker,'utf8').split(/\r?\n/)
+  assert.equal(lines[0], 'argc=5')
+  assert.deepEqual(lines.slice(1,6), argv.map(a=>'arg=['+a+']'))
+  assert.equal(lines[6], 'root='+root)
+  assert.ok(lines[7].startsWith('pwd='), lines[7])
+  assert.equal(existsSync(join(root,'args.txt')), false, '脚本的工作目录应是脚本所在目录')
 })

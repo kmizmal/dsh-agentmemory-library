@@ -196,7 +196,7 @@ try {
   // ── 检索命中 ──
   const found = await expectOk('library_search', { query: 'copyparty' })
   assert.equal(found.total, 2)
-  assert.ok(found.hits.some((h) => h.path === path.join('主题', 'copyparty.md')))
+  assert.ok(found.hits.some((h) => h.path === '主题/copyparty.md'))
 
   const tagged = await expectOk('library_search', { query: 'copyparty', tag: 'webdav' })
   assert.equal(tagged.total, 1)
@@ -225,7 +225,7 @@ try {
   // ── 写入闭环：写 → 搜得到 → 索引生成物被拒 ──
   const written = await expectOk('library_write', {
     path: '主题/新增.md',
-    content: doc('summary: 新增主题', '# 新增\n\n独特标记 qqqzzz'),
+    content: doc('summary: 新增主题\ndate: 2026-01-01\ntags: [测试]', '# 新增\n\n独特标记 qqqzzz'),
   })
   assert.equal(written.changed, true)
   assert.ok(written.hint.includes('library_publish'))
@@ -236,7 +236,7 @@ try {
 
   const untouched = await expectOk('library_write', {
     path: '主题/新增.md',
-    content: doc('summary: 新增主题', '# 新增\n\n独特标记 qqqzzz'),
+    content: doc('summary: 新增主题\ndate: 2026-01-01\ntags: [测试]', '# 新增\n\n独特标记 qqqzzz'),
   })
   assert.equal(untouched.changed, false)
 
@@ -248,18 +248,18 @@ try {
   // 可选收尾：publish:true 时顺带跑一次，结果挂在 publish 字段上
   const writtenWithPublish = await expectOk('library_write', {
     path: '主题/顺带收尾.md',
-    content: doc('summary: 顺带收尾', '# 收尾\n\n标记 sssvvv'),
+    content: doc('summary: 顺带收尾\ndate: 2026-01-01\ntags: [测试]', '# 收尾\n\n标记 sssvvv'),
     publish: true,
   })
   assert.equal(writtenWithPublish.publish.ok, true, JSON.stringify(writtenWithPublish.publish))
   assert.ok(writtenWithPublish.publish.stdoutTail.includes('fake publish'), writtenWithPublish.publish.stdoutTail)
-  assert.ok(writtenWithPublish.hint.includes('publish 已跑完'), writtenWithPublish.hint)
+  assert.ok(writtenWithPublish.hint.includes('publish 已完成'), writtenWithPublish.hint)
 
   // 收尾失败绝不能把已落盘的写库翻成 ok:false（模型会据此重试、重复写一遍）
   fs.writeFileSync(publishFailsWhen, '1')
   const publishBroke = await expectOk('library_write', {
     path: '主题/收尾失败.md',
-    content: doc('summary: 收尾失败也要写成功', '# 收尾失败\n\n标记 tttuuu'),
+    content: doc('summary: 收尾失败也要写成功\ndate: 2026-01-01\ntags: [测试]', '# 收尾失败\n\n标记 tttuuu'),
     publish: true,
   })
   assert.equal(publishBroke.changed, true)
@@ -277,7 +277,7 @@ try {
   })
   assert.equal(replaced.changed, true)
   assert.equal(replaced.occurrences, 1)
-  assert.equal(replaced.matches[0].line, 6)
+  assert.equal(replaced.matches[0].line, 8)
   assert.ok(replaced.hint.includes('library_publish'))
   const afterReplace = await expectOk('library_search', { query: 'rrrwww' })
   assert.equal(afterReplace.total, 1)
@@ -287,7 +287,8 @@ try {
   const bigDoc = ['---', 'summary: 大文件', '---', '# 大文件', '', '- 上游未修', '', '- 另一条', '', '- 上游未修', ''].join('\n')
   fs.writeFileSync(path.join(libraryRoot, '主题', '大.md'), bigDoc)
   const ambiguous = await expectFail('library_replace', { path: '主题/大.md', oldString: '上游未修', newString: 'x' }, 'AMBIGUOUS_MATCH')
-  assert.ok(ambiguous.message.includes('6') && ambiguous.message.includes('10'), ambiguous.message)
+  // 公开错误只回安全 code/通用消息；命中行号仍由 computeReplacement 的低层测试覆盖。
+  assert.match(ambiguous.message, /AMBIGUOUS_MATCH/)
   assert.equal(fs.readFileSync(path.join(libraryRoot, '主题', '大.md'), 'utf8'), bigDoc, '拒绝时不得改动文件')
   const allReplaced = await expectOk('library_replace', { path: '主题/大.md', oldString: '上游未修', newString: '已修', all: true })
   assert.equal(allReplaced.occurrences, 2)

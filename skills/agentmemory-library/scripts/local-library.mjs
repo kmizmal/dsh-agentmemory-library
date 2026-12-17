@@ -1,4 +1,5 @@
 // Shared by the offline CLIs. Never discover a remote mirror or create a missing root.
+import { frontmatterOf } from '../../../lib/frontmatter.mjs'
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, posix, resolve, win32 } from 'node:path'
@@ -48,29 +49,15 @@ export function checkedPath(root, raw) {
   return path
 }
 
-// Read only the metadata used by these CLIs; this is not a general YAML parser.
-export function metadata(raw) {
+// Reuse the shared reader so CLI, index and tool consumers agree on metadata.
+// The loose header slice is kept only for the title-search scope of the CLI.
+export function metadata(raw, path) {
   const text = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
   const match = /^---\n([\s\S]*?)^---[ \t]*(?:\n|$)/m.exec(text)
-  const front = match?.index === 0 ? match : null
-  const head = front?.[1] || '', body = front ? text.slice(front[0].length) : text
-  const unquote = s => s.trim().replace(/^(?:"([\s\S]*)"|'([\s\S]*)')$/, (_,a,b) => a ?? b)
-  const out = { head, title: body.match(/^#[ \t]+(.+)$/m)?.[1]?.trim() || '', tags:[], date:'', summary:'' }
-  const rows = head.split('\n')
-  for (let i=0;i<rows.length;i++) {
-    const m = /^(summary|description|date|project|title|tags):[ \t]*(.*)$/.exec(rows[i]); if (!m) continue
-    const [,key,value] = m
-    if (key === 'tags') {
-      if (value.trim()) out.tags.push(...value.replace(/^\s*\[|\]\s*$/g,'').split(',').map(unquote).filter(Boolean))
-      else while (i+1 < rows.length && /^\s*-\s+/.test(rows[i+1])) out.tags.push(unquote(rows[++i].replace(/^\s*-\s+/,'')))
-    } else {
-      let val = value
-      if (/^(?:[>|][+-]?)?$/.test(val.trim())) {
-        const lines = []; while (i+1<rows.length && /^\s+\S/.test(rows[i+1])) lines.push(rows[++i].trim()); val = lines.join(' ')
-      }
-      if (key !== 'title' || !out.title) out[key === 'description' ? 'summary' : key] = unquote(val)
-    }
+  const head = match?.index === 0 ? match[1] : ''
+  const fm = frontmatterOf(raw, path === undefined ? undefined : { path })
+  return {
+    head, title: fm.title, tags: fm.tags, date: fm.date, project: fm.project, summary: fm.summary,
+    ...(fm.issues ? { issues: fm.issues } : {}),
   }
-  out.tags = [...new Set(out.tags)]
-  return out
 }
