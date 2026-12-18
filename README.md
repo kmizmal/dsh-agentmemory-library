@@ -47,7 +47,7 @@ dsh plugin --profile web add "https://github.com/kmizmal/dsh-agentmemory-library
 `web` 是示例 profile，可换成你要安装的 CLI profile。这个链接跟随 GitHub 的 `master` 分支，
 锁文件会记录本次安装解析到的提交，不会在每次启动时自动更新。
 
-如果该 profile 的宿主已在运行，安装后重启它；否则直接启动即可。开发与本地打包验证见[测试](#测试)。
+如果该 profile 的宿主已在运行，安装后重启它；否则直接启动即可。本包声明 `engines.dsh: ^0.3.0-rc.3`，在 DSH 0.3.0-rc.3 上验证；0.3.0 起工具执行器是根注册表（`@deepseek-ai/dsh-tool-registry-native`），已按新 API 适配。开发与本地打包验证见[测试](#测试)。
 
 ## 设置页
 
@@ -575,9 +575,9 @@ npm run test:acceptance                  # 普通合成回归、严格 React/JSD
 npm run test:release                     # 完整开发套件 + 严格渲染、真实包双入口
 ```
 
-包门禁运行 **3 个 MCP 协议版本 × 7 个工具**；另以真实 Cordis、ToolRuntime、native executor 及 Schemastery 加载插件，校验七个原生 schema、调用全部七工具并卸载，验证独立 publish 与 write+publish 都作用于临时库。不会打开桌面、读取真实 profile 或安装正式插件，不能把它视为完整桌面 GUI 测试。Windows 自动查找 DSH NEXT 安装资源；其它安装方式通过 `DSH_TEST_ASAR` 指向应用的 app.asar 或 `DSH_HOST_MODULE_ROOT` 指向含宿主依赖的 node_modules。未提供可用宿主依赖的包门禁会失败。严格门禁只认可明确列名的不适用平台用例；缺渲染依赖或未分类的跳过均会失败。
+包门禁运行 **3 个 MCP 协议版本 × 7 个工具**；另以真实 Cordis、ToolRuntime、native tool registry（`@deepseek-ai/dsh-tool-registry-native`）及 Schemastery 加载插件，校验七个原生 schema、调用全部七工具并卸载，验证独立 publish 与 write+publish 都作用于临时库。不会打开桌面、读取真实 profile 或安装正式插件，不能把它视为完整桌面 GUI 测试。Windows 自动查找 DSH NEXT 安装资源；其它安装方式通过 `DSH_TEST_ASAR` 指向应用的 app.asar 或 `DSH_HOST_MODULE_ROOT` 指向含宿主依赖的 node_modules。未提供可用宿主依赖的包门禁会失败。严格门禁只认可明确列名的不适用平台用例；缺渲染依赖或未分类的跳过均会失败。
 
-需要验证全套 Cordis/原生 executor 的开发者可另跑 `npm run test:host`，需提供含 dsh-app-boot、Cordis、native executor 的完整发行依赖。`npm run test:mcp` 为原有含回环 Obsidian 夹具的扩展协议测试；`node scripts/test-mcp.mjs --smoke` 单独运行三代协议的普通本地往返。
+需要验证全套 Cordis/原生工具注册表的开发者可另跑 `npm run test:host`，需提供含 dsh-app-boot、Cordis、`@deepseek-ai/dsh-tool-registry-native` 的完整发行依赖。`npm run test:mcp` 为原有含回环 Obsidian 夹具的扩展协议测试；`node scripts/test-mcp.mjs --smoke` 单独运行三代协议的普通本地往返。
 
 ## 回滚
 

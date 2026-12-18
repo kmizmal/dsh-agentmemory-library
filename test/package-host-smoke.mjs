@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { createRequire, registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 const names=['@deepseek-ai/dsh-tools','@deepseek-ai/schemastery']
-const runtimeNames=['@deepseek-ai/cordis','@deepseek-ai/dsh-tool-executor-native']
+const runtimeNames=['@deepseek-ai/cordis','@deepseek-ai/dsh-tool-registry-native']
 const safeChild = (root,rel) => {
   const dst=path.resolve(root,...rel.split('/'))
   if (!dst.startsWith(root+path.sep)) throw Error('unsafe module directory')
@@ -71,7 +71,7 @@ export async function smoke(packageRoot) {
     const rootPrefix=pathToFileURL(path.resolve(packageRoot)+path.sep).href
     hooks=registerHooks({resolve(n,ctx,next){if(Object.hasOwn(urls,n)&&ctx.parentURL?.startsWith(rootPrefix))return {url:urls[n],shortCircuit:true};return next(n,ctx)}})
     const entry=await import(pathToFileURL(path.join(packageRoot,'index.js')).href)
-    const [{Context,Service}, dshTools, nativeExecutor]=await Promise.all(
+    const [{Context,Service}, dshTools, nativeRegistry]=await Promise.all(
       [runtimeNames[0],names[0],runtimeNames[1]].map(name=>import(pathToFileURL(require.resolve(name)).href)))
     class Prompt extends Service {
       constructor(ctx){super(ctx,'systemPrompt')}
@@ -82,11 +82,11 @@ export async function smoke(packageRoot) {
     try {
       await ctx.plugin(Prompt).await()
       await ctx.plugin(dshTools.ToolRuntime).await()
-      await ctx.plugin(nativeExecutor).await()
+      await ctx.plugin(nativeRegistry).await()
       const fiber=ctx.plugin(entry,{mode:'local',local:{root:library},guidance:false})
       await fiber.await()
-      assert.equal(ctx.tools.schemas().length,7)
-      for(const schema of ctx.tools.schemas()) dshTools.assertSupportedJsonSchema(schema.parameters)
+      assert.equal(ctx.tools.getAll().length,7)
+      for(const schema of ctx.tools.getAll()) dshTools.assertSupportedJsonSchema(schema.parameters)
       let seq=0
       const call=async(name,args)=>{
         const id='smoke-'+ ++seq
@@ -105,8 +105,8 @@ export async function smoke(packageRoot) {
     assert.equal((await call('publish',{check:true})).exitCode,0)
     assert.ok(fs.existsSync(path.join(library,'_index.json'))&&!fs.existsSync(path.join(home,'_index.json')))
       await fiber.dispose()
-      assert.equal(ctx.tools.schemas().length,0)
-      console.log('Native packaged-entry smoke: real Cordis, ToolRuntime, native executor, seven tool schemas/calls and dispose; selected-root publish verified. No desktop GUI.')
+      assert.equal(ctx.tools.getAll().length,0)
+      console.log('Native packaged-entry smoke: real Cordis, ToolRuntime, native tool registry, seven tool schemas/calls and dispose; selected-root publish verified. No desktop GUI.')
     } finally {await ctx.fiber.dispose()}
   } finally { hooks?.deregister();fs.rmSync(work,{recursive:true,force:true}) }
 }

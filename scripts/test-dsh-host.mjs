@@ -42,7 +42,7 @@ if (!fs.existsSync(path.join(hostRoot, '@deepseek-ai', 'dsh-app-boot', 'package.
   console.error(
     `[test-dsh-host] 未运行：缺 DSH 宿主模块根 —— ${hostRoot} 下没有 @deepseek-ai/dsh-app-boot。\n` +
       '请设置 DSH_HOST_MODULE_ROOT 指向包含 @deepseek-ai/dsh 的 node_modules 目录\n' +
-      '（完整集成需要 Cordis、dsh-app-boot 和 native executor；桌面发行版可用 --smoke）。\n' +
+      '（完整集成需要 Cordis、dsh-app-boot 和 @deepseek-ai/dsh-tool-registry-native；桌面发行版可用 --smoke）。\n' +
       'obsidian 宿主往返未运行：缺宿主模块根。',
   )
   process.exit(1)
@@ -85,13 +85,13 @@ fs.writeFileSync(fakePublish, [
   'if (existsSync(' + JSON.stringify(publishFailsWhen) + ')) process.exitCode = 2',
 ].join('\n'))
 
-const [{ Context, Service }, tools, boot, nativeExecutor] = await Promise.all([
+const [{ Context, Service }, tools, boot, nativeRegistry] = await Promise.all([
   load('@deepseek-ai/cordis'),
   load('@deepseek-ai/dsh-tools'),
   load('@deepseek-ai/dsh-app-boot'),
-  // 0.2.2 起 tools.execute() 必须有一个已加载的 executor，否则抛
-  // ToolExecutorUnavailableError: The selected tool executor is unavailable.
-  load('@deepseek-ai/dsh-tool-executor-native'),
+  // 0.3.0 起工具执行器改为根注册表：tools.execute() 必须有已加载的 native
+  // 根注册表，否则抛 TOOL_REGISTRY_UNAVAILABLE。0.2.x 的 executor 包已改名。
+  load('@deepseek-ai/dsh-tool-registry-native'),
 ])
 const version = boot.getDshRuntimeVersion()
 
@@ -156,7 +156,7 @@ let fiber
 try {
   await ctx.plugin(Prompt).await()
   await ctx.plugin(tools.ToolRuntime).await()
-  await ctx.plugin(nativeExecutor).await()
+  await ctx.plugin(nativeRegistry).await()
 
   const manifest = boot.readProfileManifest('compat', pluginRoot)
   assert.equal(manifest.name, 'dsh-agentmemory-library')
@@ -179,7 +179,7 @@ try {
   await fiber.await()
 
   // ── 五个工具都在，且 schema 合法 ──
-  const schemas = ctx.tools.schemas()
+  const schemas = ctx.tools.getAll()
   const names = schemas.map((s) => s.name).sort()
   assert.deepEqual(names, [
     'library_list',
@@ -348,7 +348,7 @@ try {
 
   // ── dispose 反注册 ──
   await fiber.dispose()
-  assert.equal(ctx.tools.schemas().length, 0, '卸载后不应残留工具')
+  assert.equal(ctx.tools.getAll().length, 0, '卸载后不应残留工具')
 
   // ── 二次加载：云端模式缺配置 → 工具仍在，但调用返回结构化的 CONFIG_INVALID ──
   fiber = ctx.plugin(mod, { mode: 'cloud', publishScript: fakePublish, guidance: false })
@@ -366,7 +366,7 @@ try {
   const missing = path.join(work, 'does-not-exist')
   fiber = ctx.plugin(mod, { root: missing, publishScript: fakePublish, guidance: false })
   await fiber.await()
-  assert.equal(ctx.tools.schemas().length, 7, '库缺失也要注册工具，让模型看到原因')
+  assert.equal(ctx.tools.getAll().length, 7, '库缺失也要注册工具，让模型看到原因')
   const r = await call('library_search', { query: 'x' })
   assert.equal(r.result.isError, false)
   assert.equal(r.value.code, 'LIBRARY_ROOT_MISSING')
@@ -394,8 +394,8 @@ try {
       obsidian: { url: obsidian.origin, folder, access: 'read' },
     })
     await fiber.await()
-    assert.deepEqual(ctx.tools.schemas().map((schema) => schema.name).sort(), names)
-    for (const schema of ctx.tools.schemas()) tools.assertSupportedJsonSchema(schema.parameters)
+    assert.deepEqual(ctx.tools.getAll().map((schema) => schema.name).sort(), names)
+    for (const schema of ctx.tools.getAll()) tools.assertSupportedJsonSchema(schema.parameters)
 
     const state = await expectOk('library_status', {})
     assert.equal(state.mode, 'obsidian')
@@ -421,7 +421,7 @@ try {
     assert.equal(obsidian.state.requests.length, beforeFailures)
     assert.ok(obsidian.state.requests.every(({ method, url }) => method === 'GET' && (url === '/' || url.startsWith(`/vault/${folder}/`))))
     await fiber.dispose()
-    assert.equal(ctx.tools.schemas().length, 0)
+    assert.equal(ctx.tools.getAll().length, 0)
   } finally {
     delete process.env[ALLOW_HTTP_ENV]
     delete process.env[TOKEN_ENV]
